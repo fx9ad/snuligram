@@ -169,7 +169,7 @@ jobs:
       - name: compute build info
         id: info
         env:
-          INU_BUILD: ${{ vars.INU_BUILD || '1' }}
+          INU_BUILD: ${{ vars.INU_BUILD || '' }}
         run: pnpm tsx scripts/ci/version.ts ${{ matrix.variant == 'pluginless' && '--pluginless' || '' }}
 
       - uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d # v4

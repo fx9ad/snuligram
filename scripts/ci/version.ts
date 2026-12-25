@@ -7,7 +7,9 @@ if (!appVerName) throw new Error('failed to read APP_VERSION_NAME')
 const appVerCode = /^APP_VERSION_CODE=(\d+)$/m.exec(props)?.[1]
 if (!appVerCode) throw new Error('failed to read APP_VERSION_CODE')
 
-const buildNum = Number(process.env.INU_BUILD ?? '1')
+const runNum = Number(process.env.GITHUB_RUN_NUMBER ?? '0')
+const fallbackBuild = Number(appVerCode) + 1_000_000 + (Number.isInteger(runNum) && runNum > 0 ? runNum : 1)
+const buildNum = process.env.INU_BUILD ? Number(process.env.INU_BUILD) : fallbackBuild
 if (!Number.isInteger(buildNum) || buildNum < 1) {
   throw new Error(`invalid INU_BUILD: ${process.env.INU_BUILD}`)
 }

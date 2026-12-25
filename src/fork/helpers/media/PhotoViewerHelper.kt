@@ -318,9 +318,7 @@ object PhotoViewerHelper {
     }
 
     private fun searchWithGoogleLens(viewer: PhotoViewer) {
-        val rawContext = viewer.containerView?.context ?: return
-        val activity = AndroidUtilities.findActivity(rawContext)
-        val launchContext = activity ?: rawContext
+        val activity = viewer.parentActivity ?: return
         val file = viewer.inu_getCurrentPhotoFile()
         if (file == null) {
             viewer.showDownloadAlert()
@@ -328,7 +326,7 @@ object PhotoViewerHelper {
         }
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(
-                launchContext,
+                activity,
                 org.telegram.messenger.ApplicationLoader.getApplicationId() + ".provider",
                 file,
             )
@@ -338,13 +336,10 @@ object PhotoViewerHelper {
                     type = "image/*"
                     putExtra(android.content.Intent.EXTRA_STREAM, uri)
                     addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    if (activity == null) {
-                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
                     setPackage(pkg)
                 }
                 try {
-                    launchContext.startActivity(intent)
+                    activity.startActivity(intent)
                     return
                 } catch (_: android.content.ActivityNotFoundException) {
                     // try next Lens package

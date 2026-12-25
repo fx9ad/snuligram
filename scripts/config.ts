@@ -55,6 +55,10 @@ export const submodulePatches: SubmodulePatch[] = [
     submodule: 'TMessagesProj/jni/tgcalls',
     patch: join(rootDir, 'patches-native/tgcalls-jni-ref-leaks.patch'),
   },
+  {
+    submodule: 'TMessagesProj/jni/mtproto-engine',
+    patch: join(rootDir, 'patches-native/mtproto-engine-fast-push.patch'),
+  },
 ]
 
 export interface VendoredCrate {
@@ -174,6 +178,10 @@ export const forkSyncFiles: ForkSyncFile[] = [
     target: 'TMessagesProj/src/main/res/values',
   },
   {
+    source: 'src/res/values/colors_inu_icon.xml',
+    target: 'TMessagesProj/src/main/res/values',
+  },
+  {
     source: 'src/res/values-ru/strings_inu.xml',
     target: 'TMessagesProj/src/main/res/values-ru',
   },
@@ -239,6 +247,10 @@ export const forkSyncFiles: ForkSyncFile[] = [
   {
     source: 'src/res/launcher/generated/mipmap-debug/*',
     target: 'TMessagesProj_App/src/debug/res/mipmap-anydpi-v26',
+  },
+  {
+    source: 'src/res/launcher/generated/mipmap/*',
+    target: 'TMessagesProj/src/main/res/mipmap-anydpi-v26',
   },
 ]
 

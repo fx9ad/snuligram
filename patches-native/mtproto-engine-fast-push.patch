@@ -1,0 +1,165 @@
+diff --git a/crates/mtproto-core/src/rpc/mod.rs b/crates/mtproto-core/src/rpc/mod.rs
+index 0793844..0c25a84 100644
+--- a/crates/mtproto-core/src/rpc/mod.rs
++++ b/crates/mtproto-core/src/rpc/mod.rs
+@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
+ 
+ pub use wrap::{
+     ApiEnvironment, ClientProxy, INIT_CONNECTION, INPUT_CLIENT_PROXY, INVOKE_WITH_APNS_SECRET, INVOKE_WITH_RECAPTCHA,
+-    MAX_WRAPPER_BYTES, Verification, flood_wait_seconds, set_init_connection_extra_flags, wrap_request, wrapper_len,
++    MAX_WRAPPER_BYTES, Verification, flood_wait_seconds, is_fast_push_enabled, set_fast_push_enabled,
++    set_init_connection_extra_flags, wrap_request, wrapper_len,
+ };
+ 
+ use crate::crypto::SecureRandom;
+diff --git a/crates/mtproto-core/src/rpc/wrap.rs b/crates/mtproto-core/src/rpc/wrap.rs
+index 53394ee..9b6ecbe 100644
+--- a/crates/mtproto-core/src/rpc/wrap.rs
++++ b/crates/mtproto-core/src/rpc/wrap.rs
+@@ -1,4 +1,4 @@
+-use core::sync::atomic::{AtomicI32, Ordering};
++use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+ 
+ use crate::tl::mtproto as tlm;
+ use crate::tl::{Writer, ids};
+@@ -6,12 +6,21 @@ use crate::tl::{Writer, ids};
+ /// initConnection flags the host adds to every initConnection the engine writes, for facts about the whole device
+ /// (Telegram Android sets 1024 on an emulator). The bits the engine owns (0 proxy, 1 params) are never taken.
+ static INIT_CONNECTION_EXTRA_FLAGS: AtomicI32 = AtomicI32::new(0);
++static FAST_PUSH_ENABLED: AtomicBool = AtomicBool::new(true);
+ 
+ /// Sets the flags of `INIT_CONNECTION_EXTRA_FLAGS`; initConnections written afterwards carry them.
+ pub fn set_init_connection_extra_flags(flags: i32) {
+     INIT_CONNECTION_EXTRA_FLAGS.store(flags & !3, Ordering::Relaxed);
+ }
+ 
++pub fn set_fast_push_enabled(enabled: bool) {
++    FAST_PUSH_ENABLED.store(enabled, Ordering::Relaxed);
++}
++
++pub fn is_fast_push_enabled() -> bool {
++    FAST_PUSH_ENABLED.load(Ordering::Relaxed)
++}
++
+ pub const INIT_CONNECTION: u32 = 0xc1cd5ea9;
+ pub const INPUT_CLIENT_PROXY: u32 = 0x75588b3f;
+ pub const INVOKE_WITH_APNS_SECRET: u32 = 0x0dae54f8;
+diff --git a/crates/mtproto-core/src/session/mod.rs b/crates/mtproto-core/src/session/mod.rs
+index fd41bd5..b8ccd43 100644
+--- a/crates/mtproto-core/src/session/mod.rs
++++ b/crates/mtproto-core/src/session/mod.rs
+@@ -1386,19 +1386,43 @@ impl Session {
+     }
+ 
+     pub fn read_disconnect_delay(&self) -> f64 {
+-        if self.uses_fast_liveness() { self.rtt_estimate() * 3.5 } else { 135.0 + self.random_delay }
++        if self.uses_fast_liveness() {
++            self.rtt_estimate() * 3.5
++        } else if crate::rpc::is_fast_push_enabled() {
++            45.0 + self.random_delay
++        } else {
++            135.0 + self.random_delay
++        }
+     }
+ 
+     pub fn ping_disconnect_delay(&self) -> f64 {
+-        if self.online && self.config.is_main { self.rtt_estimate() * 2.5 } else { 135.0 + self.random_delay }
++        if self.online && self.config.is_main {
++            self.rtt_estimate() * 2.5
++        } else if crate::rpc::is_fast_push_enabled() {
++            45.0 + self.random_delay
++        } else {
++            135.0 + self.random_delay
++        }
+     }
+ 
+     fn ping_may_delay(&self) -> f64 {
+-        if self.uses_fast_liveness() { self.rtt_estimate() * 0.5 } else { 30.0 + self.random_delay }
++        if self.uses_fast_liveness() {
++            self.rtt_estimate() * 0.5
++        } else if crate::rpc::is_fast_push_enabled() {
++            10.0 + self.random_delay * 0.5
++        } else {
++            30.0 + self.random_delay
++        }
+     }
+ 
+     fn ping_must_delay(&self) -> f64 {
+-        let delay = if self.uses_fast_liveness() { self.rtt_estimate() } else { 60.0 + self.random_delay };
++        let delay = if self.uses_fast_liveness() {
++            self.rtt_estimate()
++        } else if crate::rpc::is_fast_push_enabled() {
++            20.0 + self.random_delay * 0.5
++        } else {
++            60.0 + self.random_delay
++        };
+         self.keepalive_cap.map_or(delay, |cap| delay.min(cap))
+     }
+ 
+diff --git a/crates/mtproto-engine/src/pipe.rs b/crates/mtproto-engine/src/pipe.rs
+index ecd0301..9338714 100644
+--- a/crates/mtproto-engine/src/pipe.rs
++++ b/crates/mtproto-engine/src/pipe.rs
+@@ -33,6 +33,9 @@ impl Pipe {
+                 match socket.peer_addr() {
+                     Ok(_) => {
+                         let _ = socket.set_nodelay(true);
++                        if mtproto_core::rpc::is_fast_push_enabled() {
++                            enable_tcp_keepalive(socket);
++                        }
+                         Ok(true)
+                     }
+                     Err(error) if error.kind() == ErrorKind::NotConnected => Ok(false),
+@@ -114,3 +117,24 @@ impl Write for Pipe {
+         }
+     }
+ }
++
++#[cfg(any(target_os = "android", target_os = "linux"))]
++#[allow(unsafe_code)]
++fn enable_tcp_keepalive(socket: &TcpStream) {
++    use std::os::fd::AsRawFd;
++    let fd = socket.as_raw_fd();
++    let keepalive: libc::c_int = 1;
++    let keepidle: libc::c_int = 25;
++    let keepintvl: libc::c_int = 5;
++    let keepcnt: libc::c_int = 3;
++    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
++    unsafe {
++        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const keepalive).cast(), len);
++        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, (&raw const keepidle).cast(), len);
++        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, (&raw const keepintvl).cast(), len);
++        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, (&raw const keepcnt).cast(), len);
++    }
++}
++
++#[cfg(not(any(target_os = "android", target_os = "linux")))]
++fn enable_tcp_keepalive(_socket: &TcpStream) {}
+diff --git a/crates/mtproto-ffi/include/mtproto_engine.h b/crates/mtproto-ffi/include/mtproto_engine.h
+index a812881..68cea94 100644
+--- a/crates/mtproto-ffi/include/mtproto_engine.h
++++ b/crates/mtproto-ffi/include/mtproto_engine.h
+@@ -410,6 +410,7 @@ void mt_buffer_free(MTBuffer *buffer);
+ /* initConnection flags added to every initConnection of every engine in the process (device facts, such as Telegram
+    Android's 1024 on an emulator); bits 0 and 1 stay the engine's. Takes effect for initConnections written after it. */
+ void mt_set_init_connection_flags(int32_t flags);
++void mt_set_fast_push(uint8_t enabled);
+ 
+ uint32_t mt_engine_abi_version(void);
+ 
+diff --git a/crates/mtproto-ffi/src/lib.rs b/crates/mtproto-ffi/src/lib.rs
+index 62863ec..ca1daef 100644
+--- a/crates/mtproto-ffi/src/lib.rs
++++ b/crates/mtproto-ffi/src/lib.rs
+@@ -700,6 +700,11 @@ pub extern "C" fn mt_set_init_connection_flags(flags: i32) {
+     mtproto_engine::mtproto_core::rpc::set_init_connection_extra_flags(flags);
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn mt_set_fast_push(enabled: u8) {
++    mtproto_engine::mtproto_core::rpc::set_fast_push_enabled(enabled != 0);
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn mt_engine_abi_version() -> u32 {
+     ABI_VERSION

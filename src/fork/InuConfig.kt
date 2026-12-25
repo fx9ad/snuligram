@@ -647,7 +647,13 @@ object InuConfig {
     val PROFILE_ID_MODE = ProfileIdModeItem()
 
     @JvmField
-    val DISABLE_CHAT_BUBBLES = BoolItem("disable_chat_bubbles", true)
+    val DISABLE_CHAT_BUBBLES = BoolItem("disable_chat_bubbles", false)
+
+    @JvmField
+    val DELAY_PUSH_PING = BoolItem("delay_push_ping", false)
+
+    @JvmField
+    val FOREGROUND_PUSH_SERVICE = BoolItem("foreground_push_service", false)
 
     @JvmField
     val WEB_PREVIEW_REPLACEMENTS_ENABLED = BoolItem("web_preview_replacements_enabled", true)
@@ -966,14 +972,8 @@ object InuConfig {
     @JvmField
     val MAP_PREVIEW_PROVIDER = MapPreviewProviderItem()
 
-    class UpdatesEnabledItem : BoolItem("updates_enabled", true, exportable = false) {
+    class UpdatesEnabledItem : BoolItem("updates_enabled", false, exportable = false) {
         override fun read(prefs: SharedPreferences): Boolean {
-            // compat, remove after a few months
-            if (!prefs.contains(key) && prefs.contains("update_channel")) {
-                val value = prefs.getInt("update_channel", 1) != 0
-                prefs.edit { putBoolean(key, value) }
-                return value
-            }
             return prefs.getBoolean(key, default)
         }
     }

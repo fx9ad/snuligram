@@ -27,6 +27,7 @@ import desu.inugram.helpers.theme.NonIslandHelper
 import desu.inugram.helpers.update.ApkInstaller
 import desu.inugram.helpers.update.UpdateHelper
 import org.telegram.messenger.AndroidUtilities
+import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.BuildConfig
 import org.telegram.messenger.LocaleController.getString
 import org.telegram.messenger.MessageObject
@@ -174,6 +175,7 @@ object InuHooks {
         ProxyVpnHelper.reconcile()
         DrawerHelper.refreshUpdateState()
         MediaSendDebugHelper.startWatchingCache()
+        ApplicationLoader.startPushService()
         // #if PLUGINS
         PluginManager.onAppInteractive()
         // #endif
@@ -210,8 +212,9 @@ object InuHooks {
     fun getCurrentAppIconLicense(): CharSequence {
         val current = LauncherIconController.LauncherIcon.entries
             .firstOrNull { LauncherIconController.isEnabled(it) }
-        val resId = when (current) {
-            LauncherIconController.LauncherIcon.DEFAULT -> R.string.InuAppIconLicenseInugram
+        val resId = when {
+            current == LauncherIconController.LauncherIcon.DEFAULT || current?.name?.startsWith("CAT_") == true ->
+                R.string.InuAppIconLicenseInugram
             else -> R.string.InuAppIconLicenseTelegram
         }
         return AndroidUtilities.replaceTags(getString(resId))

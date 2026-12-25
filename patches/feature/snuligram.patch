@@ -1,0 +1,797 @@
+diff --git a/TMessagesProj/build.gradle b/TMessagesProj/build.gradle
+index 90242f8..f9633c3 100644
+--- a/TMessagesProj/build.gradle
++++ b/TMessagesProj/build.gradle
+@@ -298,16 +298,16 @@ android {
+ 
+     buildTypes {
+         debug {
+-            jniDebuggable true
++            jniDebuggable false
+             shrinkResources false
+             multiDexEnabled true
+-            ndk.debugSymbolLevel = 'FULL'
++            ndk.debugSymbolLevel = 'NONE'
+             buildConfigField "String", "BUILD_VERSION_STRING", "\"" + rootProject.ext.verName + "\""
+             buildConfigField "String", "BUILD_DATE", "\"" + rootProject.ext.buildDate + "\""
+             buildConfigField "String", "INU_BUILD_TYPE", "\"" + (System.getenv('INU_BUILD_TYPE') ?: 'debug') + "\""
+             buildConfigField "int", "STOCK_VERSION_CODE", String.valueOf(rootProject.ext.stockVerCode)
+-            buildConfigField "boolean", "DEBUG_VERSION", "true"
+-            buildConfigField "boolean", "DEBUG_PRIVATE_VERSION", "true"
++            buildConfigField "boolean", "DEBUG_VERSION", "false"
++            buildConfigField "boolean", "DEBUG_PRIVATE_VERSION", "false"
+             buildConfigField "boolean", "BUNDLE", "false"
+         }
+ 
+diff --git a/TMessagesProj/jni/TgNetWrapper.cpp b/TMessagesProj/jni/TgNetWrapper.cpp
+index b3db947..59b8c3a 100644
+--- a/TMessagesProj/jni/TgNetWrapper.cpp
++++ b/TMessagesProj/jni/TgNetWrapper.cpp
+@@ -294,6 +294,10 @@ void setPushConnectionEnabled(JNIEnv *env, jclass c, jint instanceNum, jboolean
+     ConnectionsManager::getInstance(instanceNum).setPushConnectionEnabled(value);
+ }
+ 
++void inu_setFastPushEnabled(JNIEnv *env, jclass c, jint instanceNum, jboolean value) {
++    ConnectionsManager::getInstance(instanceNum).inu_setFastPushEnabled(value);
++}
++
+ void applyDnsConfig(JNIEnv *env, jclass c, jint instanceNum, jlong address, jstring phone, jint date) {
+     const char *phoneStr = env->GetStringUTFChars(phone, 0);
+ 
+@@ -566,6 +570,7 @@ static JNINativeMethod ConnectionsManagerMethods[] = {
+         {"native_setIpStrategy", "(IB)V", (void *) setIpStrategy},
+         {"native_setNetworkAvailable", "(IZIZ)V", (void *) setNetworkAvailable},
+         {"native_setPushConnectionEnabled", "(IZ)V", (void *) setPushConnectionEnabled},
++        {"native_inu_setFastPushEnabled", "(IZ)V", (void *) inu_setFastPushEnabled},
+         {"native_setJava", "(Z)V", (void *) setJava},
+         {"native_setRustEngine", "(IZ)V", (void *) setRustEngine},
+         {"native_applyDnsConfig", "(IJLjava/lang/String;I)V", (void *) applyDnsConfig},
+diff --git a/TMessagesProj/jni/prebuild/include/mtproto_engine/mtproto_engine.h b/TMessagesProj/jni/prebuild/include/mtproto_engine/mtproto_engine.h
+index a812881..68cea94 100644
+--- a/TMessagesProj/jni/prebuild/include/mtproto_engine/mtproto_engine.h
++++ b/TMessagesProj/jni/prebuild/include/mtproto_engine/mtproto_engine.h
+@@ -410,6 +410,7 @@ void mt_buffer_free(MTBuffer *buffer);
+ /* initConnection flags added to every initConnection of every engine in the process (device facts, such as Telegram
+    Android's 1024 on an emulator); bits 0 and 1 stay the engine's. Takes effect for initConnections written after it. */
+ void mt_set_init_connection_flags(int32_t flags);
++void mt_set_fast_push(uint8_t enabled);
+ 
+ uint32_t mt_engine_abi_version(void);
+ 
+diff --git a/TMessagesProj/jni/tgnet/ConnectionSocket.cpp b/TMessagesProj/jni/tgnet/ConnectionSocket.cpp
+index 6606445..4972db4 100644
+--- a/TMessagesProj/jni/tgnet/ConnectionSocket.cpp
++++ b/TMessagesProj/jni/tgnet/ConnectionSocket.cpp
+@@ -208,6 +208,14 @@ void ConnectionSocket::openConnectionInternal(bool ipv6) {
+     if (setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(int))) {
+         if (LOGS_ENABLED) DEBUG_E("connection(%p) set TCP_NODELAY failed", this);
+     }
++    if (setsockopt(socketFd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(int)) == 0) {
++        int keepIdle = 25;
++        int keepIntvl = 5;
++        int keepCnt = 3;
++        setsockopt(socketFd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(int));
++        setsockopt(socketFd, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntvl, sizeof(int));
++        setsockopt(socketFd, IPPROTO_TCP, TCP_KEEPCNT, &keepCnt, sizeof(int));
++    }
+ #ifdef DEBUG_VERSION
+     int size = 4 * 1024 * 1024;
+     if (setsockopt(socketFd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(int))) {
+diff --git a/TMessagesProj/jni/tgnet/ConnectionsManager.cpp b/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
+index 2237f30..ac57acc 100644
+--- a/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
++++ b/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
+@@ -183,7 +183,8 @@ int ConnectionsManager::callEvents(int64_t now) {
+     if (!networkPaused) {
+         return 1000;
+     }
+-    auto timeToPushPing = (int32_t) ((sendingPushPing ? 30000 : nextPingTimeOffset) - llabs(now - lastPushPingTime));
++    int32_t pushTimeout = inuFastPushEnabled.load() ? 10000 : 30000;
++    auto timeToPushPing = (int32_t) ((sendingPushPing ? pushTimeout : nextPingTimeOffset) - llabs(now - lastPushPingTime));
+     if (timeToPushPing <= 0) {
+         return 1000;
+     }
+@@ -232,7 +233,10 @@ void ConnectionsManager::select() {
+ 
+     Datacenter *datacenter = getDatacenterWithId(currentDatacenterId);
+     if (pushConnectionEnabled && !engineMode) {
+-        if ((sendingPushPing && llabs(now - lastPushPingTime) >= 30000) || llabs(now - lastPushPingTime) >= nextPingTimeOffset + 10000) {
++        bool fastPush = inuFastPushEnabled.load();
++        int32_t pushPingTimeout = fastPush ? 10000 : 30000;
++        int32_t pushGraceOffset = fastPush ? 5000 : 10000;
++        if ((sendingPushPing && llabs(now - lastPushPingTime) >= pushPingTimeout) || llabs(now - lastPushPingTime) >= nextPingTimeOffset + pushGraceOffset) {
+             lastPushPingTime = 0;
+             sendingPushPing = false;
+             if (datacenter != nullptr) {
+@@ -248,7 +252,11 @@ void ConnectionsManager::select() {
+             lastPushPingTime = now;
+             uint8_t offset;
+             RAND_bytes(&offset, 1);
+-            nextPingTimeOffset = 60000 * 3 + (offset % 40) - 20;
++            if (fastPush) {
++                nextPingTimeOffset = 20000 + (offset % 5) * 1000;
++            } else {
++                nextPingTimeOffset = 60000 * 3 + (offset % 40) - 20;
++            }
+             if (datacenter != nullptr) {
+                 sendPing(datacenter, true);
+             }
+@@ -1893,7 +1901,7 @@ void ConnectionsManager::sendPing(Datacenter *datacenter, bool usePushConnection
+     auto request = new TL_ping_delay_disconnect();
+     request->ping_id = ++lastPingId;
+     if (usePushConnection) {
+-        request->disconnect_delay = 60 * 7;
++        request->disconnect_delay = inuFastPushEnabled.load() ? 90 : (60 * 7);
+         sendingPushPingTime = getCurrentTimeMonotonicMillis();
+     } else {
+         request->disconnect_delay = testBackend ? 10 : 35;
+@@ -3813,6 +3821,26 @@ void ConnectionsManager::setPushConnectionEnabled(bool value) {
+     }
+ }
+ 
++void ConnectionsManager::inu_setFastPushEnabled(bool value) {
++    inuFastPushEnabled.store(value);
++    mt_set_fast_push(value ? 1 : 0);
++    scheduleTask([&, value] {
++        nextPingTimeOffset = value ? 20000 : (60000 * 3);
++        if (engineMode && value) {
++            for (auto &iter : engine->sessions) {
++                mt_session_set_online(EngineHost::getInstance()->engine(), iter.second.handle, (uint8_t) engine->online);
++            }
++        }
++        if (value && pushConnectionEnabled && !engineMode) {
++            Datacenter *datacenter = getDatacenterWithId(currentDatacenterId);
++            if (datacenter != nullptr) {
++                lastPushPingTime = getCurrentTimeMonotonicMillis();
++                sendPing(datacenter, true);
++            }
++        }
++    });
++}
++
+ inline bool checkPhoneByPrefixesRules(std::string phone, std::string rules) {
+     if (rules.empty() || phone.empty()) {
+         return true;
+diff --git a/TMessagesProj/jni/tgnet/ConnectionsManager.h b/TMessagesProj/jni/tgnet/ConnectionsManager.h
+index 2375a86..4ddebfe 100644
+--- a/TMessagesProj/jni/tgnet/ConnectionsManager.h
++++ b/TMessagesProj/jni/tgnet/ConnectionsManager.h
+@@ -81,6 +81,7 @@ public:
+     void setSystemLangCode(std::string langCode);
+     void updateDcSettings(uint32_t datacenterId, bool workaround, bool ifLoadingTryAgain);
+     void setPushConnectionEnabled(bool value);
++    void inu_setFastPushEnabled(bool value);
+     void applyDnsConfig(NativeByteBuffer *buffer, std::string phone, int32_t date);
+     int64_t checkProxy(std::string address, uint16_t port, std::string username, std::string password, std::string secret, onRequestTimeFunc requestTimeFunc, jobject ptr1);
+ 
+@@ -209,7 +210,7 @@ private:
+     int32_t currentPingTimeLive = 0;
+     bool registeringForPush = false;
+     int64_t lastPushPingTime = 0;
+-    int32_t nextPingTimeOffset = 60000 * 3;
++    int32_t nextPingTimeOffset = 20000;
+     int64_t sendingPushPingTime = 0;
+     bool sendingPushPing = false;
+     bool sendingPing = false;
+@@ -296,6 +297,7 @@ private:
+     bool currentUserPremium = false;
+     bool registeredForInternalPush = false;
+     bool pushConnectionEnabled = true;
++    std::atomic<bool> inuFastPushEnabled{true};
+     int32_t currentPerformanceClass = -1;
+ 
+     std::map<uint32_t, std::vector<std::unique_ptr<NetworkMessage>>> genericMessagesToDatacenters;
+diff --git a/TMessagesProj/jni/tgnet/ConnectionsManagerEngine.cpp b/TMessagesProj/jni/tgnet/ConnectionsManagerEngine.cpp
+index 5614958..d63b40f 100644
+--- a/TMessagesProj/jni/tgnet/ConnectionsManagerEngine.cpp
++++ b/TMessagesProj/jni/tgnet/ConnectionsManagerEngine.cpp
+@@ -1334,9 +1334,10 @@ void ConnectionsManager::onEngineEvent(uint64_t handle, EngineEvent &event) {
+             if (networkPaused) {
+                 // In tgnet's sleep this session stands for its push connection (engineSessionSleeps), which the server
+                 // sends an updatesTooLong only for what deserves a push; this session gets every update, so it wakes
+-                // tgnet (its keep time, as a push does) at most every 30 s.
++                // tgnet (its keep time, as a push does) at most every 30 s (or 1 s with fast push enabled).
+                 int64_t now = getCurrentTimeMonotonicMillis();
+-                if (engine->lastUpdateWake == 0 || now - engine->lastUpdateWake >= 30000) {
++                int64_t wakeInterval = inuFastPushEnabled.load() ? 1000 : 30000;
++                if (engine->lastUpdateWake == 0 || now - engine->lastUpdateWake >= wakeInterval) {
+                     engine->lastUpdateWake = now;
+                     lastPauseTime = now;
+                     if (LOGS_ENABLED) DEBUG_D("account%d: engine update while sleeping: internal push", instanceNum);
+diff --git a/TMessagesProj/src/main/AndroidManifest.xml b/TMessagesProj/src/main/AndroidManifest.xml
+index 8f05679..a7a1bf6 100644
+--- a/TMessagesProj/src/main/AndroidManifest.xml
++++ b/TMessagesProj/src/main/AndroidManifest.xml
+@@ -25,6 +25,7 @@
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+@@ -139,6 +140,86 @@
+             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+         </activity-alias>
+ 
++        <activity-alias
++            android:enabled="false"
++            android:name="org.telegram.messenger.CatBlushIcon"
++            android:targetActivity="org.telegram.ui.LaunchActivity"
++            android:icon="@mipmap/snuli_icon_1"
++            android:roundIcon="@mipmap/snuli_icon_1_round"
++            android:exported="true">
++
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
++            </intent-filter>
++            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
++        </activity-alias>
++
++        <activity-alias
++            android:enabled="false"
++            android:name="org.telegram.messenger.CatTeaseIcon"
++            android:targetActivity="org.telegram.ui.LaunchActivity"
++            android:icon="@mipmap/snuli_icon_2"
++            android:roundIcon="@mipmap/snuli_icon_2_round"
++            android:exported="true">
++
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
++            </intent-filter>
++            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
++        </activity-alias>
++
++        <activity-alias
++            android:enabled="false"
++            android:name="org.telegram.messenger.CatComfortIcon"
++            android:targetActivity="org.telegram.ui.LaunchActivity"
++            android:icon="@mipmap/snuli_icon_3"
++            android:roundIcon="@mipmap/snuli_icon_3_round"
++            android:exported="true">
++
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
++            </intent-filter>
++            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
++        </activity-alias>
++
++        <activity-alias
++            android:enabled="false"
++            android:name="org.telegram.messenger.CatHugIcon"
++            android:targetActivity="org.telegram.ui.LaunchActivity"
++            android:icon="@mipmap/snuli_icon_4"
++            android:roundIcon="@mipmap/snuli_icon_4_round"
++            android:exported="true">
++
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
++            </intent-filter>
++            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
++        </activity-alias>
++
++        <activity-alias
++            android:enabled="false"
++            android:name="org.telegram.messenger.CatCozyIcon"
++            android:targetActivity="org.telegram.ui.LaunchActivity"
++            android:icon="@mipmap/snuli_icon_5"
++            android:roundIcon="@mipmap/snuli_icon_5_round"
++            android:exported="true">
++
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
++            </intent-filter>
++            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
++        </activity-alias>
++
+         <activity-alias
+             android:enabled="false"
+             android:name="org.telegram.messenger.StockIcon"
+@@ -363,6 +444,7 @@
+         <activity
+             android:name="org.telegram.ui.BubbleActivity"
+             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|uiMode|smallestScreenSize|screenLayout"
++            android:enableOnBackInvokedCallback="false"
+             android:hardwareAccelerated="true"
+             android:windowSoftInputMode="adjustResize"
+             android:allowEmbedded="true"
+@@ -568,7 +650,7 @@
+             android:name=".NotificationsService"
+             android:enabled="true"
+             android:exported="true"
+-            android:foregroundServiceType="dataSync"
++            android:foregroundServiceType="remoteMessaging"
+         />
+         <service
+             android:name=".NotificationRepeat"
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/AppGlobalConfig.java b/TMessagesProj/src/main/java/org/telegram/messenger/AppGlobalConfig.java
+index 77ff66e..0d363ff 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/AppGlobalConfig.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/AppGlobalConfig.java
+@@ -103,7 +103,7 @@ public class AppGlobalConfig {
+      * network starts ({@link #mtprotoEngineAtStart}), so a change takes effect after a restart. While the key is absent:
+      * on in the beta builds (public and private), off in the others.
+      */
+-    public final ConfigBoolean androidMtprotoEngine = ConfigBoolean.builder().name("android_mtproto_engine").defaultValue(BuildConfig.DEBUG_VERSION || BuildConfig.DEBUG_PRIVATE_VERSION).ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
++    public final ConfigBoolean androidMtprotoEngine = ConfigBoolean.builder().name("android_mtproto_engine").defaultValue(true).ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
+ 
+     /** account.reportSimBindDiagnostics accepts events from this account (scope, official API ID, cohort). Off while the key is absent. */
+     public final ConfigBoolean simBindDiagnostics = ConfigBoolean.builder().name("sim_bind_diagnostics").ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+index 41a0a41..b4c16b0 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+@@ -423,16 +423,28 @@ public class ApplicationLoader extends Application {
+         if (preferences.contains("pushService")) {
+             enabled = preferences.getBoolean("pushService", true);
+         } else {
+-            enabled = MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("keepAliveService", false);
++            enabled = MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("keepAliveService", true);
+         }
++        Intent serviceIntent = new Intent(applicationContext, NotificationsService.class);
+         if (enabled) {
+             try {
+-                applicationContext.startService(new Intent(applicationContext, NotificationsService.class));
++                boolean useForeground = Build.VERSION.SDK_INT >= 26
++                        && !desu.inugram.InuConfig.DELAY_PUSH_PING.getValue()
++                        && desu.inugram.InuConfig.FOREGROUND_PUSH_SERVICE.getValue();
++                if (useForeground) {
++                    applicationContext.startForegroundService(serviceIntent);
++                } else {
++                    applicationContext.startService(serviceIntent);
++                }
+             } catch (Throwable ignore) {
++                try {
++                    applicationContext.startService(serviceIntent);
++                } catch (Throwable ignore2) {
+ 
++                }
+             }
+         } else {
+-            applicationContext.stopService(new Intent(applicationContext, NotificationsService.class));
++            applicationContext.stopService(serviceIntent);
+         }
+     }
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsService.java b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsService.java
+index a32cd26..169f273 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsService.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsService.java
+@@ -8,21 +8,129 @@
+ 
+ package org.telegram.messenger;
+ 
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
+ import android.app.Service;
+ import android.content.Intent;
+ import android.content.SharedPreferences;
++import android.content.pm.ServiceInfo;
++import android.os.Build;
++import android.os.Handler;
+ import android.os.IBinder;
++import android.os.Looper;
++
++import androidx.core.app.NotificationCompat;
++
++import org.telegram.tgnet.ConnectionsManager;
++import org.telegram.ui.LaunchActivity;
+ 
+ public class NotificationsService extends Service {
+ 
++    private static final int INU_FOREGROUND_ID = 7741;
++    private static final String INU_CHANNEL_ID = "inu_push_keepalive";
++    private static final long INU_HEARTBEAT_INTERVAL_MS = 25_000L;
++
++    private final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
++    private boolean foregroundActive;
++
++    private final Runnable heartbeatRunnable = new Runnable() {
++        @Override
++        public void run() {
++            if (desu.inugram.InuConfig.DELAY_PUSH_PING.getValue()) {
++                return;
++            }
++            try {
++                if (ApplicationLoader.isNetworkOnline()) {
++                    for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++                        if (UserConfig.getInstance(a).isClientActivated()) {
++                            ConnectionsManager.getInstance(a).checkConnection();
++                        }
++                    }
++                }
++            } catch (Throwable ignore) {
++
++            }
++            heartbeatHandler.postDelayed(this, INU_HEARTBEAT_INTERVAL_MS);
++        }
++    };
++
++    private void syncForegroundState() {
++        boolean fastPush = !desu.inugram.InuConfig.DELAY_PUSH_PING.getValue();
++        boolean wantForeground = fastPush && desu.inugram.InuConfig.FOREGROUND_PUSH_SERVICE.getValue();
++        if (wantForeground) {
++            if (!foregroundActive) {
++                try {
++                    if (Build.VERSION.SDK_INT >= 26) {
++                        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
++                        if (nm != null && nm.getNotificationChannel(INU_CHANNEL_ID) == null) {
++                            NotificationChannel channel = new NotificationChannel(
++                                    INU_CHANNEL_ID,
++                                    LocaleController.getString(R.string.InuPushServiceChannel),
++                                    NotificationManager.IMPORTANCE_MIN
++                            );
++                            channel.setShowBadge(false);
++                            channel.setSound(null, null);
++                            channel.enableVibration(false);
++                            nm.createNotificationChannel(channel);
++                        }
++                    }
++                    Intent launchIntent = new Intent(this, LaunchActivity.class);
++                    launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++                    PendingIntent pi = PendingIntent.getActivity(
++                            this,
++                            0,
++                            launchIntent,
++                            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
++                    );
++                    Notification notification = new NotificationCompat.Builder(this, INU_CHANNEL_ID)
++                            .setSmallIcon(R.drawable.notification)
++                            .setContentTitle(LocaleController.getString(R.string.AppName))
++                            .setContentText(LocaleController.getString(R.string.InuPushServiceRunning))
++                            .setContentIntent(pi)
++                            .setOngoing(true)
++                            .setSilent(true)
++                            .setPriority(NotificationCompat.PRIORITY_MIN)
++                            .build();
++                    if (Build.VERSION.SDK_INT >= 34) {
++                        startForeground(INU_FOREGROUND_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
++                    } else {
++                        startForeground(INU_FOREGROUND_ID, notification);
++                    }
++                    foregroundActive = true;
++                } catch (Throwable e) {
++                    FileLog.e(e);
++                }
++            }
++        } else if (foregroundActive) {
++            try {
++                if (Build.VERSION.SDK_INT >= 24) {
++                    stopForeground(STOP_FOREGROUND_REMOVE);
++                } else {
++                    stopForeground(true);
++                }
++            } catch (Throwable ignore) {
++
++            }
++            foregroundActive = false;
++        }
++        heartbeatHandler.removeCallbacks(heartbeatRunnable);
++        if (fastPush) {
++            heartbeatHandler.postDelayed(heartbeatRunnable, INU_HEARTBEAT_INTERVAL_MS);
++        }
++    }
++
+     @Override
+     public void onCreate() {
+         super.onCreate();
+         ApplicationLoader.postInitApplication();
++        syncForegroundState();
+     }
+ 
+     @Override
+     public int onStartCommand(Intent intent, int flags, int startId) {
++        syncForegroundState();
+         return START_STICKY;
+     }
+ 
+@@ -32,6 +140,8 @@ public class NotificationsService extends Service {
+     }
+ 
+     public void onDestroy() {
++        heartbeatHandler.removeCallbacks(heartbeatRunnable);
++        foregroundActive = false;
+         super.onDestroy();
+         SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
+         if (preferences.getBoolean("pushService", true)) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+index 63817a2..926246f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
++++ b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+@@ -294,6 +294,7 @@ public class ConnectionsManager extends BaseController {
+             userPremium = getUserConfig().getCurrentUser().premium;
+         }
+         init(SharedConfig.buildVersion(), TLRPC.LAYER, BuildVars.APP_ID, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, FileLog.getNetworkLogPath(), pushString, fingerprint, timezoneOffset, getUserConfig().getClientUserId(), userPremium, enablePushConnection);
++        native_inu_setFastPushEnabled(currentAccount, !desu.inugram.InuConfig.DELAY_PUSH_PING.getValue());
+     }
+ 
+     private String getRegId() {
+@@ -316,7 +317,16 @@ public class ConnectionsManager extends BaseController {
+         if (preferences.contains("pushConnection")) {
+             return preferences.getBoolean("pushConnection", true);
+         } else {
+-            return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("backgroundConnection", false);
++            return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("backgroundConnection", true);
++        }
++    }
++
++    public static void inu_syncPushPingSettings() {
++        boolean fastPush = !desu.inugram.InuConfig.DELAY_PUSH_PING.getValue();
++        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++            if (Instance[a] != null || UserConfig.getInstance(a).isClientActivated()) {
++                getInstance(a).native_inu_setFastPushEnabled(a, fastPush);
++            }
+         }
+     }
+ 
+@@ -1098,6 +1108,7 @@ public class ConnectionsManager extends BaseController {
+     public static native void native_setJava(boolean useJavaByteBuffers);
+     public static native void native_setRustEngine(int currentAccount, boolean value);
+     public static native void native_setPushConnectionEnabled(int currentAccount, boolean value);
++    public static native void native_inu_setFastPushEnabled(int currentAccount, boolean value);
+     public static native void native_applyDnsConfig(int currentAccount, long address, String phone, int date);
+     public static native long native_checkProxy(int currentAccount, String address, int port, String username, String password, String secret, RequestTimeDelegate requestTimeDelegate);
+     public static native void native_onHostNameResolved(String host, long address, String ip);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java
+index 43e1272..9023948 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java
+@@ -9,6 +9,7 @@
+ package org.telegram.ui;
+ 
+ import android.content.Intent;
++import android.os.Build;
+ import android.os.Bundle;
+ import android.os.SystemClock;
+ import android.view.View;
+@@ -334,19 +335,26 @@ public class BubbleActivity extends BasePermissionsActivity implements INavigati
+ 
+     @Override
+     public void onBackPressed() {
+-        if (mainFragmentsStack.size() == 1) {
+-            super.onBackPressed();
++        if (passcodeView != null && passcodeView.getVisibility() == View.VISIBLE) {
+             return;
+         }
+-        if (passcodeView.getVisibility() == View.VISIBLE) {
+-            finish();
++        if (ContentPreviewViewer.hasInstance() && ContentPreviewViewer.getInstance().isVisible()) {
++            ContentPreviewViewer.getInstance().closeWithMenu();
++            return;
++        }
++        if (SecretMediaViewer.hasInstance() && SecretMediaViewer.getInstance().isVisible()) {
++            SecretMediaViewer.getInstance().closePhoto(true, false);
+             return;
+         }
+-        if (PhotoViewer.getInstance().isVisible()) {
++        if (PhotoViewer.hasInstance() && PhotoViewer.getInstance().isVisible()) {
+             PhotoViewer.getInstance().closePhoto(true, false);
+-        } else {
+-            actionBarLayout.onBackPressed();
++            return;
++        }
++        if (ArticleViewer.hasInstance() && ArticleViewer.getInstance().isVisible()) {
++            ArticleViewer.getInstance().close(true, false);
++            return;
+         }
++        actionBarLayout.onBackPressed();
+     }
+ 
+     @Override
+@@ -358,8 +366,7 @@ public class BubbleActivity extends BasePermissionsActivity implements INavigati
+     @Override
+     public boolean needCloseLastFragment(INavigationLayout layout) {
+         if (layout.getFragmentStack().size() <= 1) {
+-            onFinish();
+-            finish();
++            super.onBackPressed();
+             return false;
+         }
+         return true;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+index fa716bb..f38a7b8 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+@@ -4387,6 +4387,11 @@ public class ChatActivity extends BaseFragment implements
+                 .setContentDescription(LocaleController.getString(R.string.InuOpenInDiscussion));
+         }
+ 
++        if (inBubbleMode) {
++            menu.addItem(ChatActionsHelper.ACTION_OPEN_IN_APP, R.drawable.msg_openin)
++                .setContentDescription(LocaleController.getString(R.string.InuOpenInApp));
++        }
++
+         if (chatMode == 0 && (threadMessageId == 0 || isTopic) && !UserObject.isReplyUser(currentUser) && !isReport()) {
+             TLRPC.UserFull userFull = null;
+             if (currentUser != null) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LauncherIconController.java b/TMessagesProj/src/main/java/org/telegram/ui/LauncherIconController.java
+index 0a40ca9..d881ae1 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LauncherIconController.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LauncherIconController.java
+@@ -36,6 +36,11 @@ public class LauncherIconController {
+ 
+     public enum LauncherIcon {
+         DEFAULT("DefaultIcon", R.drawable.icon_background_inu, R.drawable.icon_foreground_inu, R.string.AppIconDefault),
++        CAT_BLUSH("CatBlushIcon", R.drawable.icon_background_inu, R.drawable.snuli_icon_1_fg, R.string.SnuliIconBlush),
++        CAT_TEASE("CatTeaseIcon", R.drawable.icon_background_inu, R.drawable.snuli_icon_2_fg, R.string.SnuliIconTease),
++        CAT_COMFORT("CatComfortIcon", R.drawable.icon_background_inu, R.drawable.snuli_icon_3_fg, R.string.SnuliIconComfort),
++        CAT_HUG("CatHugIcon", R.drawable.icon_background_inu, R.drawable.snuli_icon_4_fg, R.string.SnuliIconHug),
++        CAT_COZY("CatCozyIcon", R.drawable.icon_background_inu, R.drawable.snuli_icon_5_fg, R.string.SnuliIconCozy),
+         STOCK("StockIcon", R.drawable.icon_background_sa, R.mipmap.icon_foreground_sa, R.string.InuAppIconStock),
+         VINTAGE("VintageIcon", R.drawable.icon_6_background_sa, R.mipmap.icon_6_foreground_sa, R.string.AppIconVintage),
+         AQUA("AquaIcon", R.drawable.icon_4_background_sa, R.mipmap.icon_foreground_sa, R.string.AppIconAqua),
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LiteModeSettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LiteModeSettingsActivity.java
+index 868e43b..323bef0 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LiteModeSettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LiteModeSettingsActivity.java
+@@ -40,7 +40,9 @@ import androidx.recyclerview.widget.LinearLayoutManager;
+ import androidx.recyclerview.widget.RecyclerView;
+ 
+ import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.ApplicationLoader;
+ import org.telegram.messenger.BuildVars;
++import org.telegram.tgnet.ConnectionsManager;
+ import org.telegram.messenger.LiteMode;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MessagesController;
+@@ -168,6 +170,15 @@ public class LiteModeSettingsActivity extends BaseFragment {
+                     SharedConfig.setAnimationsEnabled(!animations);
+                     editor.commit();
+                     ((TextCell) view).setChecked(!animations);
++                } else if (item.type == inu_TYPE_DELAY_PUSH_PING) {
++                    boolean delayed = desu.inugram.InuConfig.DELAY_PUSH_PING.toggle();
++                    ((TextCell) view).setChecked(delayed);
++                    ConnectionsManager.inu_syncPushPingSettings();
++                    ApplicationLoader.startPushService();
++                } else if (item.type == inu_TYPE_FOREGROUND_PUSH_SERVICE) {
++                    boolean fg = desu.inugram.InuConfig.FOREGROUND_PUSH_SERVICE.toggle();
++                    ((TextCell) view).setChecked(fg);
++                    ApplicationLoader.startPushService();
+                 }
+             }
+             GlassEngine.getCurrentGlassSettings();
+@@ -308,6 +319,10 @@ public class LiteModeSettingsActivity extends BaseFragment {
+ 
+         items.add(Item.asSwitch(LocaleController.getString(R.string.LiteSmoothTransitions), SWITCH_TYPE_SMOOTH_TRANSITIONS));
+         items.add(Item.asInfo(LocaleController.getString("LiteSmoothTransitionsInfo")));
++        items.add(Item.asSwitch(LocaleController.getString(R.string.InuDelayPushPing), inu_TYPE_DELAY_PUSH_PING));
++        items.add(Item.asInfo(LocaleController.getString(R.string.InuDelayPushPingInfo)));
++        items.add(Item.asSwitch(LocaleController.getString(R.string.InuForegroundPushService), inu_TYPE_FOREGROUND_PUSH_SERVICE));
++        items.add(Item.asInfo(LocaleController.getString(R.string.InuForegroundPushServiceInfo)));
+ 
+         adapter.setItems(oldItems, items);
+     }
+@@ -368,6 +383,8 @@ public class LiteModeSettingsActivity extends BaseFragment {
+     public static final int SWITCH_TYPE_SMOOTH_TRANSITIONS = 1;
+     private static final int inu_TYPE_ANIMATED_AVATARS = 2;
+     private static final int inu_TYPE_CHAT_EFFECTS = 3;
++    private static final int inu_TYPE_DELAY_PUSH_PING = 4;
++    private static final int inu_TYPE_FOREGROUND_PUSH_SERVICE = 5;
+ 
+     private class Adapter extends AdapterWithDiffUtils {
+ 
+@@ -448,6 +465,10 @@ public class LiteModeSettingsActivity extends BaseFragment {
+                     SharedPreferences preferences = MessagesController.getGlobalMainSettings();
+                     boolean animations = preferences.getBoolean("view_animations", true);
+                     textCell.setTextAndCheck(item.text, animations, false);
++                } else if (item.type == inu_TYPE_DELAY_PUSH_PING) {
++                    textCell.setTextAndCheck(item.text, desu.inugram.InuConfig.DELAY_PUSH_PING.getValue(), false);
++                } else if (item.type == inu_TYPE_FOREGROUND_PUSH_SERVICE) {
++                    textCell.setTextAndCheck(item.text, desu.inugram.InuConfig.FOREGROUND_PUSH_SERVICE.getValue(), false);
+                 }
+             }
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/NotificationsSettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/NotificationsSettingsActivity.java
+index f1e253a..c668ca4 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/NotificationsSettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/NotificationsSettingsActivity.java
+@@ -733,7 +733,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
+                 getNotificationsController().updateBadge();
+             } else if (position == notificationsServiceConnectionRow) {
+                 SharedPreferences preferences = MessagesController.getNotificationsSettings(currentAccount);
+-                enabled = preferences.getBoolean("pushConnection", getMessagesController().config.backgroundConnection.get());
++                enabled = preferences.getBoolean("pushConnection", true);
+                 SharedPreferences.Editor editor = preferences.edit();
+                 editor.putBoolean("pushConnection", !enabled);
+                 editor.commit();
+@@ -762,7 +762,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
+                 }
+             } else if (position == notificationsServiceRow) {
+                 SharedPreferences preferences = MessagesController.getNotificationsSettings(currentAccount);
+-                enabled = preferences.getBoolean("pushService", getMessagesController().config.keepAliveService.get());
++                enabled = preferences.getBoolean("pushService", true);
+                 SharedPreferences.Editor editor = preferences.edit();
+                 editor.putBoolean("pushService", !enabled);
+                 editor.commit();
+@@ -1029,9 +1029,9 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
+                     } else if (position == androidAutoAlertRow) {
+                         checkCell.setTextAndCheck("Android Auto", preferences.getBoolean("EnableAutoNotifications", false), true);
+                     } else if (position == notificationsServiceRow) {
+-                        checkCell.setTextAndValueAndCheck(getString("NotificationsService", R.string.NotificationsService), getString("NotificationsServiceInfo", R.string.NotificationsServiceInfo), preferences.getBoolean("pushService", getMessagesController().config.keepAliveService.get()), true, true);
++                        checkCell.setTextAndValueAndCheck(getString("NotificationsService", R.string.NotificationsService), getString("NotificationsServiceInfo", R.string.NotificationsServiceInfo), preferences.getBoolean("pushService", true), true, true);
+                     } else if (position == notificationsServiceConnectionRow) {
+-                        checkCell.setTextAndValueAndCheck(getString("NotificationsServiceConnection", R.string.NotificationsServiceConnection), getString("NotificationsServiceConnectionInfo", R.string.NotificationsServiceConnectionInfo), preferences.getBoolean("pushConnection", getMessagesController().config.backgroundConnection.get()), true, true);
++                        checkCell.setTextAndValueAndCheck(getString("NotificationsServiceConnection", R.string.NotificationsServiceConnection), getString("NotificationsServiceConnectionInfo", R.string.NotificationsServiceConnectionInfo), preferences.getBoolean("pushConnection", true), true, true);
+                     } else if (position == badgeNumberShowRow) {
+                         checkCell.setTextAndCheck(getString("BadgeNumberShow", R.string.BadgeNumberShow), getNotificationsController().showBadgeNumber, true);
+                     } else if (position == badgeNumberMutedRow) {
+diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
+index 687d506..3e31352 100644
+--- a/TMessagesProj/src/main/res/values/strings.xml
++++ b/TMessagesProj/src/main/res/values/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Inugram</string>
+-    <string name="AppNameBeta">Inugram Beta</string>
++    <string name="AppName">Snuligram</string>
++    <string name="AppNameBeta">Snuligram</string>
+     <string name="LanguageName">English</string>
+     <string name="English">English</string>
+     <string name="LanguageNameInEnglish">English</string>
+@@ -2775,8 +2775,8 @@
+     <string name="AuthAnotherClientUrl">This code can be used to allow someone to log in to your Telegram account.\n\nTo confirm Telegram login, please go to Settings &gt; Devices &gt; Scan QR and scan the code.</string>
+     <string name="QRCodePermissionNoCameraWithHint">**Telegram** needs camera access so that you can scan QR codes. Tap Settings -> Permissions, and turn **Camera** on.</string>
+     <string name="SetProfilePhoto">Set Profile Photo</string>
+-    <string name="AppUpdate">Update Inugram</string>
+-    <string name="AppUpdateBeta">Update Inugram Beta</string>
++    <string name="AppUpdate">Update Snuligram</string>
++    <string name="AppUpdateBeta">Update Snuligram</string>
+     <string name="AppUpdateVersionAndSize">Version %1$s • %2$s</string>
+     <string name="AppBetaUpdateVersion">Version %1$s (%2$s)</string>
+     <string name="AppUpdateDownloading">Downloading %1$d%%...</string>
+@@ -4223,7 +4223,7 @@
+     <string name="ViewMessageStatistic">Message Statistic</string>
+     <string name="ViewMessage">Open Message</string>
+     <!--Intro view-->
+-    <string name="Page1Title">Inugram</string>
++    <string name="Page1Title">Snuligram</string>
+     <string name="Page2Title">Fast</string>
+     <string name="Page3Title">Free</string>
+     <string name="Page4Title">Secure</string>
+diff --git a/TMessagesProj_App/build.gradle b/TMessagesProj_App/build.gradle
+index 7774ac6..1b29cb9 100644
+--- a/TMessagesProj_App/build.gradle
++++ b/TMessagesProj_App/build.gradle
+@@ -69,15 +69,15 @@ android {
+ 
+     buildTypes {
+         debug {
+-            debuggable true
+-            jniDebuggable true
++            debuggable false
++            jniDebuggable false
+             signingConfig signingConfigs.release
+             applicationIdSuffix ".beta"
+-            minifyEnabled false
+-            shrinkResources false
++            minifyEnabled true
++            shrinkResources true
+             multiDexEnabled true
+             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), '../TMessagesProj/proguard-rules.pro'
+-            ndk.debugSymbolLevel = 'FULL'
++            ndk.debugSymbolLevel = 'NONE'
+         }
+ 
+         release {
+@@ -107,7 +107,7 @@ android {
+         minSdk 26
+         targetSdk 36
+         versionName rootProject.ext.verName
+-        ndkVersion rootProject.ext.inuNdkVersion
++        ndkVersion "27.2.12479018"
+ 
+         ndk {
+             abiFilters "arm64-v8a"

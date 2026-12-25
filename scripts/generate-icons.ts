@@ -65,6 +65,7 @@ function shapeToPathXml(shape: SvgShape, monochrome: boolean): string | null {
   if (!fill && !stroke) return null
   const attrs: string[] = [`android:pathData="${shape.d}"`]
   if (fill) attrs.push(`android:fillColor="${monochrome ? '#FFFFFFFF' : fill}"`)
+  if (fill) attrs.push(`android:fillType="evenOdd"`)
   if (stroke) {
     attrs.push(`android:strokeColor="${monochrome ? '#FFFFFFFF' : stroke}"`)
     attrs.push(`android:strokeWidth="${fmtNum(Number(shape.strokeWidth ?? 1))}"`)
@@ -161,12 +162,12 @@ function buildNotificationVector(shapes: SvgShape[], srcW: number, srcH: number)
   })
 }
 
-function buildAdaptiveIcon(foreground: string): string {
+function buildAdaptiveIcon(foreground: string, monochrome = 'icon_plane_inu'): string {
   return `<?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background android:drawable="@drawable/icon_background_inu" />
     <foreground android:drawable="@drawable/${foreground}" />
-    <monochrome android:drawable="@drawable/icon_plane_inu" />
+    <monochrome android:drawable="@drawable/${monochrome}" />
 </adaptive-icon>
 `
 }
@@ -174,24 +175,13 @@ function buildAdaptiveIcon(foreground: string): string {
 function buildBackgroundVector(): string {
   return `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="${ADAPTIVE_SIZE}dp"
     android:height="${ADAPTIVE_SIZE}dp"
     android:viewportWidth="${ADAPTIVE_SIZE}"
     android:viewportHeight="${ADAPTIVE_SIZE}">
-    <path android:pathData="M0,0h${ADAPTIVE_SIZE}v${ADAPTIVE_SIZE}h-${ADAPTIVE_SIZE}z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:type="linear"
-                android:startX="0"
-                android:startY="0"
-                android:endX="0"
-                android:endY="${ADAPTIVE_SIZE}">
-                <item android:offset="0" android:color="${BG_GRADIENT_FROM}" />
-                <item android:offset="1" android:color="${BG_GRADIENT_TO}" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <path
+        android:pathData="M0,0h${ADAPTIVE_SIZE}v${ADAPTIVE_SIZE}h-${ADAPTIVE_SIZE}z"
+        android:fillColor="@color/inu_icon_bg" />
 </vector>
 `
 }
@@ -218,7 +208,7 @@ const fg = await loadSvg('src/res/launcher/icon.svg')
 const mono = await loadSvg('src/res/launcher/icon-mono.svg')
 
 const foreground = buildForegroundVector(fg.shapes, fg.srcW, fg.srcH, false)
-const foregroundDebug = buildForegroundVector(fg.shapes, fg.srcW, fg.srcH, false, true)
+const foregroundDebug = buildForegroundVector(fg.shapes, fg.srcW, fg.srcH, false)
 const monochrome = buildForegroundVector(mono.shapes, mono.srcW, mono.srcH, true)
 const settingsIcon = buildSettingsVector(mono.shapes, mono.srcW, mono.srcH)
 const notificationIcon = buildNotificationVector(mono.shapes, mono.srcW, mono.srcH)
@@ -238,6 +228,21 @@ const targets: [string, string][] = [
   [`${GEN_DEBUG_MIPMAP}/ic_launcher.xml`, debugIcon],
   [`${GEN_DEBUG_MIPMAP}/ic_launcher_round.xml`, debugIcon],
 ]
+
+const GEN_MIPMAP = 'src/res/launcher/generated/mipmap'
+for (let i = 1; i <= 5; i++) {
+  const vFg = await loadSvg(`src/res/launcher/variants/snuli_${i}.svg`)
+  const vMono = await loadSvg(`src/res/launcher/variants/snuli_${i}-mono.svg`)
+  const fgName = `snuli_icon_${i}_fg`
+  const monoName = `snuli_icon_${i}_mono`
+  const mipmapXml = buildAdaptiveIcon(fgName, monoName)
+  targets.push(
+    [`${GEN_DRAWABLE}/${fgName}.xml`, buildForegroundVector(vFg.shapes, vFg.srcW, vFg.srcH, false)],
+    [`${GEN_DRAWABLE}/${monoName}.xml`, buildForegroundVector(vMono.shapes, vMono.srcW, vMono.srcH, true)],
+    [`${GEN_MIPMAP}/snuli_icon_${i}.xml`, mipmapXml],
+    [`${GEN_MIPMAP}/snuli_icon_${i}_round.xml`, mipmapXml],
+  )
+}
 
 let dirty = false
 for (const [rel, content] of targets) {

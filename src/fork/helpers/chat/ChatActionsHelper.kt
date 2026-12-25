@@ -2,6 +2,7 @@ package desu.inugram.helpers.chat
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -32,6 +33,7 @@ import java.util.WeakHashMap
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.BuildVars
 import org.telegram.messenger.ChatObject
+import org.telegram.messenger.DialogObject
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.MediaController
 import org.telegram.messenger.MessageObject
@@ -60,6 +62,7 @@ import org.telegram.ui.Components.ItemOptions
 import org.telegram.ui.Components.LayoutHelper
 import org.telegram.ui.Components.SharedMediaLayout
 import org.telegram.ui.Components.TranslateAlert2
+import org.telegram.ui.LaunchActivity
 import org.telegram.ui.ManageLinksActivity
 import org.telegram.ui.MessageSendPreview
 import org.telegram.ui.RestrictedLanguagesSelectActivity
@@ -86,6 +89,7 @@ object ChatActionsHelper {
     const val ACTION_SHOW_HIDDEN_MESSAGES = 522
     const val ACTION_ADD_TO_NEWS = 523
     const val ACTION_REMOVE_FROM_NEWS = 524
+    const val ACTION_OPEN_IN_APP = 525
 
     // selection action mode
     const val ACTION_SELECT_RANGE = 1500
@@ -499,6 +503,7 @@ object ChatActionsHelper {
             )
             ACTION_PINNED_UNPIN_ALL -> activity.bottomOverlayChatText?.callOnClick()
             ACTION_OPEN_IN_DISCUSSION -> openInDiscussionGroup(activity)
+            ACTION_OPEN_IN_APP -> openInApp(activity)
             ACTION_ADD_TO_NEWS, ACTION_REMOVE_FROM_NEWS -> activity.inu_toggleNews()
 
             ACTION_SELECT_RANGE -> fillSelectionGaps(activity)
@@ -520,6 +525,26 @@ object ChatActionsHelper {
             putInt("message_id", activity.threadId.toInt())
         }
         activity.presentFragment(ChatActivity(args))
+    }
+
+    private fun openInApp(activity: ChatActivity) {
+        val parent = activity.parentActivity ?: return
+        val intent = Intent(parent, LaunchActivity::class.java).apply {
+            action = "com.tmessages.openchat${Math.random()}${Int.MAX_VALUE}"
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("currentAccount", activity.currentAccount)
+            val dialogId = activity.dialogId
+            if (DialogObject.isUserDialog(dialogId)) {
+                putExtra("userId", dialogId)
+            } else {
+                putExtra("chatId", -dialogId)
+                if (activity.isTopic && activity.topicId != 0L) {
+                    putExtra("topicId", activity.topicId)
+                }
+            }
+        }
+        parent.startActivity(intent)
+        parent.finish()
     }
 
     // visibility predicates mirror the matching cells in ChatEditActivity

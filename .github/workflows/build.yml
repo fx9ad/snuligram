@@ -51,8 +51,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: full
-            worktree: worktree
           - variant: pluginless
             worktree: worktree-pluginless
     outputs:
@@ -166,7 +164,7 @@ jobs:
             sdk/types/android.tl.d.ts
             sdk/types/tl-names.txt
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: compute build info
         id: info
@@ -202,16 +200,24 @@ jobs:
       - name: reset ccache stats
         run: ccache -z
 
-      - name: build (unsigned, debug-keyed)
+      - name: build rust bundle (arm64-v8a)
+        working-directory: ${{ matrix.worktree }}
+        run: |
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          rustup toolchain install 1.99.1 --target aarch64-linux-android
+          CARGO_TARGET_DIR=/tmp/tgrust-target ABIS="arm64-v8a" ./TMessagesProj/jni/prebuild/build_rust_bundle.sh
+          rm -rf /tmp/tgrust-target
+
+      - name: build (snuligram)
         working-directory: ${{ matrix.worktree }}
         env:
           COMMIT_ID: ${{ github.sha }}
           INU_BUILD: ${{ steps.info.outputs.build-num }}
-          INU_BUILD_TYPE: release
+          INU_BUILD_TYPE: debug
           CCACHE_COMPILERCHECK: content
           CCACHE_SLOPPINESS: time_macros,file_macro,include_file_mtime,include_file_ctime,locale,system_headers
           CCACHE_BASEDIR: ${{ github.workspace }}/${{ matrix.worktree }}
-        run: ./gradlew --no-daemon :TMessagesProj_App:assembleRelease
+        run: ./gradlew --no-daemon :TMessagesProj_App:assembleDebug
 
       - name: show ccache stats
         if: always()
@@ -220,8 +226,8 @@ jobs:
       - name: stage artifacts
         run: |
           mkdir -p out
-          apk='${{ matrix.variant == 'full' && steps.info.outputs.apk-full-name || steps.info.outputs.apk-pluginless-name }}'
-          cp '${{ matrix.worktree }}/TMessagesProj_App/build/outputs/apk/release/app.apk' "out/$apk"
+          apk='snuligram-${{ steps.info.outputs.ver-name }}-${{ steps.info.outputs.build-num }}.apk'
+          cp '${{ matrix.worktree }}/TMessagesProj_App/build/outputs/apk/debug/app.apk' "out/$apk"
           if [ '${{ matrix.variant }}' != full ]; then
             exit 0
           fi
@@ -245,4 +251,4 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}-unsigned-${{ matrix.variant }}
           path: out/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7

@@ -2,8 +2,12 @@ package desu.inugram.helpers.chat
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -13,7 +17,9 @@ import android.util.SparseArray
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import desu.inugram.InuConfig
 // #if PLUGINS
@@ -31,9 +37,12 @@ import desu.inugram.helpers.translate.TranslateHelper
 import desu.inugram.ui.showInputDialog
 import java.util.WeakHashMap
 import org.telegram.messenger.AndroidUtilities
+import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.BuildVars
 import org.telegram.messenger.ChatObject
 import org.telegram.messenger.DialogObject
+import org.telegram.messenger.FileLoader
+import org.telegram.messenger.FileLog
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.MediaController
 import org.telegram.messenger.MessageObject
@@ -49,6 +58,7 @@ import org.telegram.ui.ActionBar.ActionBarMenuSubItem
 import org.telegram.ui.ActionBar.AlertDialog
 import org.telegram.ui.ActionBar.BaseFragment
 import org.telegram.ui.ActionBar.Theme
+import org.telegram.ui.ActionBar.ThemeBind
 import org.telegram.ui.AvatarPreviewer
 import org.telegram.ui.BasePermissionsActivity
 import org.telegram.ui.Cells.CheckBoxCell
@@ -642,6 +652,7 @@ object ChatActionsHelper {
         internal val chat: ChatActivity?,
         internal val clearSelection: Runnable,
         internal val forwardWithoutQuote: Runnable,
+        internal val shareButton: View? = null,
     ) {
         // #if PLUGINS
         internal var plugins: SelectionPluginMenu? = null
@@ -696,6 +707,29 @@ object ChatActionsHelper {
         actionModeViews: ArrayList<View>,
         forward: Utilities.Callback<View>,
     ): SelectionMenu {
+        val shareButton = ImageView(layout.context).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            setImageResource(R.drawable.msg_shareout)
+            colorFilter = PorterDuffColorFilter(
+                fragment.getThemedColor(Theme.key_actionBarActionModeDefaultIcon),
+                PorterDuff.Mode.MULTIPLY,
+            )
+            ThemeBind.selectorBackground(
+                this,
+                Theme.createSelectorDrawable(fragment.getThemedColor(Theme.key_actionBarActionModeDefaultSelector), 1),
+                null,
+                ThemeBind.of(Theme.key_actionBarActionModeDefaultSelector),
+                fragment.resourceProvider,
+            )
+            contentDescription = LocaleController.getString(R.string.ShareFile)
+            visibility = View.GONE
+        }
+        actionModeLayout.addView(
+            shareButton,
+            LinearLayout.LayoutParams(AndroidUtilities.dp(54f), ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        actionModeViews.add(shareButton)
+
         val overflow = ActionBarMenuItem(
             layout.context,
             null,
@@ -727,7 +761,12 @@ object ChatActionsHelper {
                 forward.run(overflow)
                 ChatHelper.pendingHideAuthor = true
             },
+            shareButton,
         )
+        shareButton.setOnClickListener {
+            shareMessages(fragment, collectSelected(menu))
+            menu.clearSelection.run()
+        }
         overflow.setDelegate { id -> handleSelectionClick(menu, id) }
         addSelectionItems(menu)
         return menu
@@ -880,6 +919,7 @@ object ChatActionsHelper {
         }
         val anyShown = messages.none { it.isSendError } && (canSave || canForward || canTranslate || canSaveToGallery || canSaveToDownloads || canPin || canUnpin)
         overflow.visibility = if (anyShown) View.VISIBLE else View.GONE
+        menu.shareButton?.visibility = if (!noForwards && canShareMessages(messages)) View.VISIBLE else View.GONE
         // #if PLUGINS
         updateSelectionPluginItems(menu)
         // #endif
@@ -1066,6 +1106,134 @@ object ChatActionsHelper {
         if (requestStoragePermissionIfNeeded(parent)) return
         saveToGallery(menu.fragment, collectSelected(menu))
         menu.clearSelection.run()
+    }
+
+    @JvmStatic
+    fun canShareSelectedMessages(activity: ChatActivity): Boolean {
+        val selected = ArrayList<MessageObject>()
+        forEachSelectedMessage(activity.selectedMessagesIds) { selected.add(it) }
+        return canShareMessages(selected)
+    }
+
+    private fun isShareableMessage(msg: MessageObject?): Boolean {
+        if (msg == null || msg.isSendError) return false
+        if (msg.isVoiceOnce || msg.isRoundOnce || msg.needDrawBluredPreview()) return false
+        if (msg.messageOwner?.noforwards == true) return false
+        return msg.isPhoto || msg.isVideo || msg.isGif || msg.isVoice || msg.isRoundVideo || msg.isDocument || msg.isMusic
+    }
+
+    private fun canShareMessages(messages: List<MessageObject>): Boolean {
+        if (messages.isEmpty()) return false
+        return messages.any(::isShareableMessage) && messages.none {
+            it.isSendError || it.isVoiceOnce || it.isRoundOnce || it.needDrawBluredPreview() || it.messageOwner?.noforwards == true
+        }
+    }
+
+    @JvmStatic
+    fun shareMessages(fragment: BaseFragment, messages: List<MessageObject>) {
+        val activity = fragment.parentActivity ?: return
+        val account = fragment.currentAccount
+        val loader = FileLoader.getInstance(account)
+        val targets = messages.filter(::isShareableMessage)
+        if (targets.isEmpty()) return
+
+        val uris = ArrayList<Uri>()
+        val sharedMessages = ArrayList<MessageObject>()
+        val missing = ArrayList<MessageObject>()
+        for (msg in targets) {
+            val file = resolveShareableFile(account, loader, msg)
+            if (file != null) {
+                val uri = try {
+                    if (Build.VERSION.SDK_INT >= 24) {
+                        FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", file)
+                    } else {
+                        Uri.fromFile(file)
+                    }
+                } catch (e: Exception) {
+                    FileLog.e(e)
+                    null
+                }
+                if (uri != null) {
+                    uris.add(uri)
+                    sharedMessages.add(msg)
+                }
+            } else {
+                missing.add(msg)
+            }
+        }
+        if (uris.isEmpty()) {
+            for (msg in missing) {
+                val owner = msg.messageOwner ?: continue
+                if (msg.isPhoto && owner.media?.photo != null) {
+                    val photoSize = FileLoader.getClosestPhotoSizeWithSize(owner.media.photo.sizes, AndroidUtilities.getPhotoSize())
+                    if (photoSize != null) {
+                        loader.loadFile(org.telegram.messenger.ImageLocation.getForPhoto(photoSize, owner.media.photo), msg, null, FileLoader.PRIORITY_HIGH, 1)
+                    }
+                } else {
+                    msg.getDocument()?.let { doc ->
+                        loader.loadFile(doc, msg, FileLoader.PRIORITY_HIGH, 0)
+                    }
+                }
+            }
+            BulletinFactory.of(fragment)
+                .createSimpleBulletin(R.raw.ic_download, LocaleController.getString(R.string.InuDownloadingToShare))
+                .show()
+            return
+        }
+
+        val mime = when {
+            sharedMessages.all { it.isPhoto } -> if (uris.size == 1) (sharedMessages[0].mimeType ?: "image/jpeg") else "image/*"
+            sharedMessages.all { it.isVideo || it.isRoundVideo } -> "video/mp4"
+            uris.size == 1 -> sharedMessages[0].mimeType ?: "*/*"
+            else -> "*/*"
+        }
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            }
+        }.apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val clip = ClipData.newUri(activity.contentResolver, "Media", uris[0])
+            for (i in 1 until uris.size) {
+                clip.addItem(ClipData.Item(uris[i]))
+            }
+            clipData = clip
+        }
+        try {
+            activity.startActivityForResult(
+                Intent.createChooser(intent, LocaleController.getString(R.string.ShareFile)),
+                500,
+            )
+        } catch (e: Exception) {
+            FileLog.e(e)
+        }
+    }
+
+    private fun resolveShareableFile(account: Int, loader: FileLoader, msg: MessageObject): java.io.File? {
+        val attach = msg.messageOwner?.attachPath
+        if (!attach.isNullOrEmpty()) {
+            val f = java.io.File(attach)
+            if (f.exists()) return f
+        }
+        val owner = msg.messageOwner
+        if (owner != null) {
+            val f = loader.getPathToMessage(owner)
+            if (f != null && f.exists()) return f
+        }
+        val cached = msg.cachedQuality?.uri?.path?.let { java.io.File(it) }
+        if (cached != null && cached.exists()) return cached
+        val doc = msg.getDocument()
+        if (doc != null) {
+            val f = loader.getPathToAttach(doc, null, false, true)
+            if (f != null && f.exists()) return f
+        }
+        return null
     }
 
     @JvmStatic

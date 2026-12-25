@@ -1,0 +1,565 @@
+diff --git a/TMessagesProj/src/main/AndroidManifest.xml b/TMessagesProj/src/main/AndroidManifest.xml
+index a7a1bf6..b7d94ee 100644
+--- a/TMessagesProj/src/main/AndroidManifest.xml
++++ b/TMessagesProj/src/main/AndroidManifest.xml
+@@ -89,6 +89,8 @@
+ 
+     <queries>
+         <package android:name="com.google.android.apps.maps"/>
++        <package android:name="com.google.ar.lens"/>
++        <package android:name="com.google.android.googlequicksearchbox"/>
+         <intent>
+             <action android:name="android.intent.action.VIEW"/>
+             <data android:scheme="ton"/>
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
+index 8412d9e..5dad3bf 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
+@@ -287,6 +287,9 @@ public class FileLoadOperation {
+     public FilePathDatabase.PathData pathSaveData;
+     private long startTime;
+     private FileLoaderPriorityQueue priorityQueue;
++    private long inu_lastActivityTime;
++    private static final long INU_DOWNLOAD_STALL_TIMEOUT_MS = 15_000L;
++    private final Runnable inu_stallWatchdogRunnable = this::inu_onDownloadStallTimeout;
+ 
+     public interface FileLoadOperationDelegate {
+         void didPreFinishLoading(FileLoadOperation operation, File finalFile);
+@@ -844,6 +847,7 @@ public class FileLoadOperation {
+         }
+         paused = true;
+         speedStartTime = 0;
++        Utilities.stageQueue.cancelRunnable(inu_stallWatchdogRunnable);
+         Utilities.stageQueue.postRunnable(() -> {
+             if (isStory) {
+                 if (BuildVars.LOGS_ENABLED) {
+@@ -1321,7 +1325,8 @@ public class FileLoadOperation {
+                 boolean preloadedByPrefixSize = preloadPrefixSize > 0 && downloadedBytes >= preloadPrefixSize && canFinishPreload();
+                 if (totalBytesCount != 0 && (videoPreloaded || downloadedBytes == totalBytesCount || preloadedByPrefixSize)) {
+                     try {
+-                        onFinishLoadingFile(false, FINISH_CODE_FILE_ALREADY_EXIST, true);
++                        boolean isPartialPreload = preloadedByPrefixSize && !videoPreloaded && downloadedBytes != totalBytesCount;
++                        onFinishLoadingFile(false, FINISH_CODE_FILE_ALREADY_EXIST, isPartialPreload);
+                     } catch (Exception e) {
+                         onFail(true, 0);
+                     }
+@@ -1525,6 +1530,7 @@ public class FileLoadOperation {
+     }
+ 
+     private void cleanup() {
++        Utilities.stageQueue.cancelRunnable(inu_stallWatchdogRunnable);
+         try {
+             if (fileOutputStream != null) {
+                 try {
+@@ -1712,7 +1718,7 @@ public class FileLoadOperation {
+                             try {
+                                 renameResult = AndroidUtilities.copyFile(cacheFileTempLocal, cacheFileFinal);
+                                 if (renameResult) {
+-                                    cacheFileFinal.delete();
++                                    cacheFileTempLocal.delete();
+                                 }
+                             } catch (Throwable e) {
+                                 FileLog.e(e);
+@@ -1983,7 +1989,12 @@ public class FileLoadOperation {
+                         foundMoovSize -= currentDownloadChunkSize;
+                     }
+                 } else {
+-                    downloadedBytes += currentBytesSize;
++                    if (notLoadedBytesRanges != null) {
++                        downloadedBytes += inu_getUnloadedOverlap(notLoadedBytesRanges, requestInfo.offset, requestInfo.offset + currentBytesSize);
++                    } else {
++                        downloadedBytes += currentBytesSize;
++                    }
++                    inu_resetStallWatchdog();
+                     if (totalBytesCount > 0) {
+                         finishedDownloading = downloadedBytes >= totalBytesCount || (preloadPrefixSize > 0 && downloadedBytes >= preloadPrefixSize && canFinishPreload() && requestInfos.isEmpty());
+                         if (downloadedBytes < totalBytesCount) {
+@@ -2024,6 +2035,13 @@ public class FileLoadOperation {
+                     channel.write(bytes.buffer);
+                     channel.force(false);
+                     addPart(notLoadedBytesRanges, requestInfo.offset, requestInfo.offset + currentBytesSize, true);
++                    if (notLoadedBytesRanges != null && notLoadedBytesRanges.isEmpty()) {
++                        finishedDownloading = true;
++                        finishPreload = false;
++                        if (totalBytesCount > 0) {
++                            downloadedBytes = totalBytesCount;
++                        }
++                    }
+                     if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
+                         FileLog.d(fileName + " add part " + requestInfo.offset + " " + (requestInfo.offset + currentBytesSize));
+                         FileLog.d(fileName + " notLoadedBytesRanges=" + notLoadedBytesRanges);
+@@ -2156,7 +2174,8 @@ public class FileLoadOperation {
+                     onFail(false, 0);
+                 } else {
+                     datacenterId = val;
+-                    requestedBytesCount = downloadedBytes = 0;
++                    removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                    clearOperation(requestInfo, false, false);
+                     startDownloadRequest(requestInfo.connectionType);
+                 }
+             } else if (error.text.contains("OFFSET_INVALID")) {
+@@ -2721,6 +2740,7 @@ public class FileLoadOperation {
+             }
+             AndroidUtilities.runOnUIThread(() -> uiRequestTokens.add(requestToken));
+             requestsCount++;
++            inu_resetStallWatchdog();
+             if (downloadRequestPacer != null) {
+                 long now = SystemClock.uptimeMillis();
+                 downloadRequestPacer.onRequestSent(now);
+@@ -2784,4 +2804,53 @@ public class FileLoadOperation {
+     private int getMaxCancelledBytesPerConnection() {
+         return isStory && !DownloadSpeedEstimator.isFast() ? 256 * 1024 : 1024 * 1024;
+     }
++
++    private long inu_getUnloadedOverlap(ArrayList<Range> ranges, long start, long end) {
++        if (ranges == null || end <= start) {
++            return Math.max(0, end - start);
++        }
++        long overlap = 0;
++        for (int a = 0, size = ranges.size(); a < size; a++) {
++            Range r = ranges.get(a);
++            long s = Math.max(start, r.start);
++            long e = Math.min(end, r.end);
++            if (e > s) {
++                overlap += e - s;
++            }
++        }
++        return overlap;
++    }
++
++    private void inu_resetStallWatchdog() {
++        if (state != stateDownloading || paused) {
++            Utilities.stageQueue.cancelRunnable(inu_stallWatchdogRunnable);
++            return;
++        }
++        inu_lastActivityTime = SystemClock.elapsedRealtime();
++        Utilities.stageQueue.cancelRunnable(inu_stallWatchdogRunnable);
++        Utilities.stageQueue.postRunnable(inu_stallWatchdogRunnable, INU_DOWNLOAD_STALL_TIMEOUT_MS);
++    }
++
++    private void inu_onDownloadStallTimeout() {
++        if (state != stateDownloading || paused || requestingReference || reuploadingCdn || requestInfos == null || requestInfos.isEmpty()) {
++            return;
++        }
++        long elapsed = SystemClock.elapsedRealtime() - inu_lastActivityTime;
++        if (elapsed < INU_DOWNLOAD_STALL_TIMEOUT_MS) {
++            Utilities.stageQueue.postRunnable(inu_stallWatchdogRunnable, INU_DOWNLOAD_STALL_TIMEOUT_MS - elapsed);
++            return;
++        }
++        if (BuildVars.LOGS_ENABLED) {
++            FileLog.d("download stall watchdog restarting " + requestInfos.size() + " requests for " + fileName);
++        }
++        int dcId = isCdn ? cdnDatacenterId : datacenterId;
++        for (int a = 0; a < requestInfos.size(); a++) {
++            RequestInfo info = requestInfos.get(a);
++            if (info.requestToken != 0) {
++                ConnectionsManager.getInstance(currentAccount).discardConnection(dcId, info.connectionType);
++            }
++        }
++        clearOperation(null, false, false);
++        startDownloadRequest(-1);
++    }
+ }
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
+index 0c43131..041b099 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
+@@ -906,23 +906,29 @@ public class FileLoader extends BaseController {
+         priority = getPriorityValue(priority);
+ 
+         if (operation != null) {
+-            if (cacheType != 10 && operation.isPreloadVideoOperation()) {
+-                operation.setIsPreloadVideoOperation(false);
+-            }
+-            operation.setForceRequest(priority > 0);
+-            operation.setStream(stream, streamPriority, streamOffset);
+-            boolean priorityChanged = false;
+-            if (operation.getPriority() != priority) {
+-                priorityChanged = true;
+-                operation.setPriority(priority);
+-            }
+-            operation.getQueue().add(operation);
+-            operation.updateProgress();
+-            if (priorityChanged) {
+-                operation.getQueue().checkLoadingOperations();
++            if (operation.isFinished()) {
++                operation.getQueue().remove(operation);
++                loadOperationPaths.remove(finalFileName);
++                operation = null;
++            } else {
++                if (cacheType != 10 && operation.isPreloadVideoOperation()) {
++                    operation.setIsPreloadVideoOperation(false);
++                }
++                operation.setForceRequest(priority > 0);
++                operation.setStream(stream, streamPriority, streamOffset);
++                boolean priorityChanged = false;
++                if (operation.getPriority() != priority) {
++                    priorityChanged = true;
++                    operation.setPriority(priority);
++                }
++                operation.getQueue().add(operation);
++                operation.updateProgress();
++                if (priorityChanged) {
++                    operation.getQueue().checkLoadingOperations();
++                }
++//                FileLog.d("load operation update position fileName=" + finalFileName + " position in queue " + operation.getPositionInQueue() + " preloadFinish " + operation.isPreloadFinished() + " priority=" + operation.getPriority());
++                return operation;
+             }
+-//            FileLog.d("load operation update position fileName=" + finalFileName + " position in queue " + operation.getPositionInQueue() + " preloadFinish " + operation.isPreloadFinished() + " priority=" + operation.getPriority());
+-            return operation;
+         }
+ 
+         File tempDir = getDirectory(MEDIA_DIR_CACHE);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/utils/Choreographer60FpsContent.java b/TMessagesProj/src/main/java/org/telegram/messenger/utils/Choreographer60FpsContent.java
+index b006531..c6e1788 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/utils/Choreographer60FpsContent.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/utils/Choreographer60FpsContent.java
+@@ -221,8 +221,8 @@ public final class Choreographer60FpsContent implements Choreographer.FrameCallb
+             mAccumulatedNs += frameTimeNanos - mLastVsyncNs;
+             mLastVsyncNs    = frameTimeNanos;
+ 
+-            if (mAccumulatedNs >= FRAME_INTERVAL_NS) {
+-                mAccumulatedNs %= FRAME_INTERVAL_NS;
++            if (mAccumulatedNs >= FRAME_INTERVAL_NS - 1_500_000L) {
++                mAccumulatedNs = Math.max(0L, mAccumulatedNs - FRAME_INTERVAL_NS);
+                 dispatchFrame(frameTimeNanos);
+             }
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java
+index 9023948..b99e6c5 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/BubbleActivity.java
+@@ -217,6 +217,9 @@ public class BubbleActivity extends BasePermissionsActivity implements INavigati
+         super.onPause();
+         actionBarLayout.onPause();
+         ApplicationLoader.externalInterfacePaused = true;
++        if (ApplicationLoader.mainInterfacePaused) {
++            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4096);
++        }
+         onPasscodePause();
+         if (passcodeView != null) {
+             passcodeView.onPause();
+@@ -264,8 +267,9 @@ public class BubbleActivity extends BasePermissionsActivity implements INavigati
+     @Override
+     protected void onResume() {
+         super.onResume();
+-        actionBarLayout.onResume();
+         ApplicationLoader.externalInterfacePaused = false;
++        instance = this;
++        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.startAllHeavyOperations, 4096);
+         onPasscodeResume();
+         if (passcodeView.getVisibility() != View.VISIBLE) {
+             actionBarLayout.onResume();
+@@ -273,7 +277,6 @@ public class BubbleActivity extends BasePermissionsActivity implements INavigati
+             actionBarLayout.dismissDialogs();
+             passcodeView.onResume();
+         }
+-        instance = this;
+     }
+ 
+     private void onPasscodePause() {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerEmojiCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerEmojiCell.java
+index 6198baa..a183b68 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerEmojiCell.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerEmojiCell.java
+@@ -103,6 +103,7 @@ public class StickerEmojiCell extends FrameLayout implements NotificationCenter.
+         };
+         imageView.setAspectFit(true);
+         imageView.setAllowLoadingOnAttachedOnly(true);
++        imageView.setAllowDrawWhileCacheGenerating(true);
+         imageView.setLayerNum(1);
+ 
+         emojiTextView = new TextView(context);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+index f38a7b8..8181749 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+@@ -11200,7 +11200,7 @@ public class ChatActivity extends BaseFragment implements
+         actionMode.setItemVisibility(star, selectedMessagesCanStarIds[0].size() + selectedMessagesCanStarIds[1].size() != 0 ? View.VISIBLE : View.GONE);
+         actionMode.setItemVisibility(delete, cantDeleteMessagesCount == 0 ? View.VISIBLE : View.GONE);
+         actionMode.setItemVisibility(tag_message, getUserConfig().isPremium() ? View.VISIBLE : View.GONE);
+-        actionMode.setItemVisibility(share, View.GONE);
++        actionMode.setItemVisibility(share, !isPeerNoForwards() && ChatActionsHelper.canShareSelectedMessages(this) ? View.VISIBLE : View.GONE);
+         ChatActionsHelper.updateActionModeVisibility(this);
+     }
+ 
+@@ -13150,44 +13150,17 @@ public class ChatActivity extends BaseFragment implements
+     }
+ 
+     private void share() {
+-        MessageObject msg = null;
++        java.util.ArrayList<MessageObject> selected = new java.util.ArrayList<>();
+         for (int a = 1; a >= 0; a--) {
+-            if (msg == null && selectedMessagesIds[a].size() != 0) {
+-                msg = messagesDict[a].get(selectedMessagesIds[a].keyAt(0));
++            for (int i = 0; i < selectedMessagesIds[a].size(); i++) {
++                selected.add(selectedMessagesIds[a].valueAt(i));
+             }
+             selectedMessagesIds[a].clear();
+             selectedMessagesCanCopyIds[a].clear();
+             selectedMessagesCanStarIds[a].clear();
+         }
+-        if (getParentActivity() != null && msg != null && (msg.isVoice() || msg.isRoundVideo()) && msg.getDocument() != null) {
+-            TLRPC.Document document = msg.getDocument();
+-            File file = FileLoader.getInstance(currentAccount).getPathToAttach(document, null, false, true);
+-            if ((msg.messageOwner != null && msg.messageOwner.attachPath != null) && (file == null || !file.exists())) {
+-                file = new File(msg.messageOwner.attachPath);
+-            }
+-            if (file != null && file.exists()) {
+-                Intent intent = new Intent(Intent.ACTION_SEND);
+-                if (msg.isVideo() || msg.isRoundVideo()) {
+-                    intent.setType("video/mp4");
+-                } else {
+-                    if (msg != null) {
+-                        intent.setType(msg.getMimeType());
+-                    } else {
+-                        intent.setType("image/jpeg");
+-                    }
+-                }
+-                if (Build.VERSION.SDK_INT >= 24) {
+-                    try {
+-                        intent.putExtra(Intent.EXTRA_STREAM, FileProvider.getUriForFile(getParentActivity(), ApplicationLoader.getApplicationId() + ".provider", file));
+-                        intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+-                    } catch (Exception e) {
+-                        FileLog.e(e);
+-                    }
+-                } else {
+-                    intent.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(file));
+-                }
+-                getParentActivity().startActivityForResult(Intent.createChooser(intent, LocaleController.getString(R.string.ShareFile)), 500);
+-            }
++        if (getParentActivity() != null && !selected.isEmpty()) {
++            ChatActionsHelper.shareMessages(this, selected);
+         }
+         hideActionMode();
+         updatePinnedMessageView(true);
+@@ -20997,21 +20970,7 @@ public class ChatActivity extends BaseFragment implements
+                 }
+ 
+                 if (shareItem != null) {
+-                    boolean show = selectedCount == 1 && !noforwards;
+-                    if (show) {
+-                        show = false;
+-                        for (int a = 0; a < 2; ++a) {
+-                            for (int i = 0; i < selectedMessagesIds[a].size(); ++i) {
+-                                MessageObject msg = selectedMessagesIds[a].valueAt(i);
+-                                if (msg == null) continue;
+-                                if (msg.isVoiceOnce() || msg.isRoundOnce()) continue;
+-                                if (msg.messageOwner.noforwards) continue;
+-                                if (msg.isVoice() || msg.isRoundVideo())
+-                                    show = true;
+-                            }
+-                        }
+-                    }
+-                    shareItem.setVisibility(show ? View.VISIBLE : View.GONE);
++                    shareItem.setVisibility(!noforwards && ChatActionsHelper.canShareSelectedMessages(this) ? View.VISIBLE : View.GONE);
+                 }
+ 
+                 if (tagItem != null) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java
+index 55296bc..35539db 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java
+@@ -290,7 +290,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
+         }
+         if (metaData[3] - lastTimeStamp != 0) {
+             invalidateAfter = metaData[3] - lastTimeStamp;
+-            if (limitFps && invalidateAfter < 32) {
++            if (limitFps && !isWebmSticker && invalidateAfter < 32) {
+                 invalidateAfter = 32;
+             }
+         }
+@@ -876,7 +876,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
+         // Choreographer owns the timing — always start decoding immediately
+         // so the next frame is ready before the next tick arrives.
+         if (useSharedQueue) {
+-            if (limitFps) {
++            if (limitFps && !isWebmSticker) {
+                 DispatchQueuePoolBackground.execute(loadFrameTask = loadFrameRunnable);
+             } else {
+                 if (cancel && loadFrameTask != null) {
+@@ -1351,7 +1351,8 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
+ 
+     @UiThread
+     private void updateCurrentFrameInternal(long now, boolean updateInBackground) {
+-        final boolean canSwapBuffers = swapBuffersAllowedByChoreographer && Math.abs(now - lastFrameTime) >= invalidateAfter
++        final boolean canSwapBuffers = swapBuffersAllowedByChoreographer
++            && (invalidateAfter <= 0 || Math.abs(now - lastFrameTime) >= Math.max(0, invalidateAfter - 8))
+             || !isRunning && decodeSingleFrame;
+ 
+         if (isRunning) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java
+index e3178de..6b7f5d7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java
+@@ -6297,6 +6297,9 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
+                 lp.rightMargin = newRightMargin;
+                 commentTextView.setLayoutParams(lp);
+             }
++            if (show && allowEnterCaption && commentTextView.getVisibility() == View.VISIBLE && !enterCommentEventSent && (isKeyboardVisible() || commentTextView.getEditText().hasFocus())) {
++                makeFocusable(getCommentView().getEditText(), true);
++            }
+         }
+         return true;
+     }
+@@ -6579,6 +6582,10 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
+         if (delegate == null) {
+             return;
+         }
++        setFocusable(true);
++        if (editText != null && editText.isFocusable() && editText.isShown()) {
++            editText.requestFocus();
++        }
+         if (!enterCommentEventSent) {
+             boolean keyboardVisible = delegate.needEnterComment();
+             enterCommentEventSent = true;
+@@ -7667,6 +7674,9 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
+                 lp.rightMargin = newRightMargin;
+                 commentTextView.setLayoutParams(lp);
+             }
++            if (count > 0 && allowEnterCaption && commentTextView.getVisibility() == View.VISIBLE && !enterCommentEventSent && (isKeyboardVisible() || commentTextView.getEditText().hasFocus())) {
++                makeFocusable(getCommentView().getEditText(), true);
++            }
+         }
+     }
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index 4dbd227..a229260 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -6995,7 +6995,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+         isResumed = false;
+         WidgetMedia.onAppPaused(true);
+         PipCoordinator.getInstance().onActivityPause(this);
+-        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4096);
++        if (BubbleActivity.instance == null || ApplicationLoader.externalInterfacePaused) {
++            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4096);
++        }
+         ApplicationLoader.mainInterfacePaused = true;
+         int account = currentAccount;
+         Utilities.stageQueue.postRunnable(() -> {
+@@ -7206,7 +7208,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+         if (staticInstanceForAlerts == this) {
+             staticInstanceForAlerts = null;
+         }
+-        if (activeInstanceCount == 0) {
++        if (activeInstanceCount == 0 && BubbleActivity.instance == null) {
+             onDestroyStaticResources();
+         }
+ 
+@@ -7530,7 +7532,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+             }
+             processBoostDialog(dialogId, null, null, chatMessageCell);
+         } else if (id == NotificationCenter.closeOtherAppActivities) {
+-            if (args[0] != this) {
++            if (args[0] != this && !(args[0] instanceof BubbleActivity)) {
+                 onFinish();
+                 finish();
+             }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SecretMediaViewer.java b/TMessagesProj/src/main/java/org/telegram/ui/SecretMediaViewer.java
+index 8dd6872..12041e3 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SecretMediaViewer.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SecretMediaViewer.java
+@@ -56,6 +56,7 @@ import android.util.Property;
+ import android.util.SparseArray;
+ import android.view.GestureDetector;
+ import android.view.Gravity;
++import android.view.KeyEvent;
+ import android.view.MotionEvent;
+ import android.view.TextureView;
+ import android.view.VelocityTracker;
+@@ -65,6 +66,8 @@ import android.view.Window;
+ import android.view.WindowInsets;
+ import android.view.WindowManager;
+ import android.view.animation.DecelerateInterpolator;
++import android.window.OnBackInvokedCallback;
++import android.window.OnBackInvokedDispatcher;
+ import android.widget.FrameLayout;
+ import android.widget.ImageView;
+ import android.widget.TextView;
+@@ -730,6 +733,17 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
+         scroller = new Scroller(activity);
+ 
+         windowView = new FrameLayout(activity) {
++            @Override
++            public boolean dispatchKeyEvent(KeyEvent event) {
++                if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
++                    if (isVisible()) {
++                        closePhoto(true, false);
++                        return true;
++                    }
++                }
++                return super.dispatchKeyEvent(event);
++            }
++
+             @Override
+             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                 int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+@@ -963,7 +977,6 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
+         windowLayoutParams.type = WindowManager.LayoutParams.LAST_APPLICATION_WINDOW;
+         windowLayoutParams.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                 WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR |
+-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                 WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS;
+         windowLayoutParams.flags |= WindowManager.LayoutParams.FLAG_SECURE;
+         AndroidUtilities.logFlagSecure();
+@@ -1567,6 +1580,8 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
+ 
+         WindowManager wm = (WindowManager) parentActivity.getSystemService(Context.WINDOW_SERVICE);
+         wm.addView(windowView, windowLayoutParams);
++        windowView.requestFocus();
++        inu_registerBackCallback();
+         secretDeleteTimer.invalidate();
+         isVisible = true;
+ 
+@@ -1722,6 +1737,7 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
+         releasePlayer();
+         if (parentActivity != null && windowView != null) {
+             try {
++                inu_unregisterBackCallback();
+                 if (windowView.getParent() != null) {
+                     WindowManager wm = (WindowManager) parentActivity.getSystemService(Context.WINDOW_SERVICE);
+                     wm.removeViewImmediate(windowView);
+@@ -2173,6 +2189,7 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
+             }
+             centerImage.setImageBitmap((Bitmap) null);
+             try {
++                inu_unregisterBackCallback();
+                 if (windowView.getParent() != null) {
+                     WindowManager wm = (WindowManager) parentActivity.getSystemService(Context.WINDOW_SERVICE);
+                     wm.removeView(windowView);
+@@ -2184,6 +2201,34 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
+         }, 50);
+     }
+ 
++    private Object inu_backCallback;
++
++    private void inu_registerBackCallback() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && windowView != null) {
++            inu_unregisterBackCallback();
++            final OnBackInvokedDispatcher dispatcher = windowView.findOnBackInvokedDispatcher();
++            if (dispatcher != null) {
++                final OnBackInvokedCallback callback = () -> {
++                    if (isVisible()) {
++                        closePhoto(true, false);
++                    }
++                };
++                inu_backCallback = callback;
++                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
++            }
++        }
++    }
++
++    private void inu_unregisterBackCallback() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && windowView != null && inu_backCallback instanceof OnBackInvokedCallback) {
++            final OnBackInvokedDispatcher dispatcher = windowView.findOnBackInvokedDispatcher();
++            if (dispatcher != null) {
++                dispatcher.unregisterOnBackInvokedCallback((OnBackInvokedCallback) inu_backCallback);
++            }
++            inu_backCallback = null;
++        }
++    }
++
+     private void updateMinMax(float scale) {
+         int maxW = (int) (centerImage.getImageWidth() * scale - getContainerViewWidth()) / 2;
+         int maxH = (int) (centerImage.getImageHeight() * scale - getContainerViewHeight()) / 2;

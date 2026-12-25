@@ -38,6 +38,7 @@ object PhotoViewerHelper {
     private const val MENU_COPY_FRAME = 101
     private const val MENU_FOOTER = 102
     private const val MENU_FOOTER_GAP = 103
+    private const val MENU_GOOGLE_LENS = 104
 
     @JvmStatic
     fun ensureEditSourceSnapshot(entry: MediaController.MediaEditState) {
@@ -233,6 +234,8 @@ object PhotoViewerHelper {
             .setColors(0xfffafafa.toInt(), 0xfffafafa.toInt())
         menuItem.addSubItem(MENU_COPY_FRAME, R.drawable.msg_copy, LocaleController.getString(R.string.InuCopyFrame))
             .setColors(0xfffafafa.toInt(), 0xfffafafa.toInt())
+        menuItem.addSubItem(MENU_GOOGLE_LENS, R.drawable.msg_search, LocaleController.getString(R.string.InuSearchWithGoogleLens))
+            .setColors(0xfffafafa.toInt(), 0xfffafafa.toInt())
     }
 
     @JvmStatic
@@ -254,6 +257,7 @@ object PhotoViewerHelper {
     fun resetMenuItems(menuItem: ActionBarMenuItem) {
         menuItem.hideSubItem(MENU_COPY_PHOTO)
         menuItem.hideSubItem(MENU_COPY_FRAME)
+        menuItem.hideSubItem(MENU_GOOGLE_LENS)
         applyFooter(menuItem, null)
     }
 
@@ -264,6 +268,7 @@ object PhotoViewerHelper {
             menuItem.showSubItem(MENU_COPY_FRAME)
         } else {
             menuItem.showSubItem(MENU_COPY_PHOTO)
+            menuItem.showSubItem(MENU_GOOGLE_LENS)
         }
     }
 
@@ -283,6 +288,8 @@ object PhotoViewerHelper {
                 val bitmap = viewer.inu_createCurrentFrameBitmap() ?: viewer.centerImage.bitmap
                 if (bitmap != null) copyBitmapToClipboard(bitmap, viewer.containerView)
             }
+
+            MENU_GOOGLE_LENS -> searchWithGoogleLens(viewer)
 
             else -> return false
         }
@@ -307,6 +314,47 @@ object PhotoViewerHelper {
             BulletinFactory.of(containerView, null)
                 .createCopyBulletin(LocaleController.getString(bulletinRes))
                 .show()
+        }
+    }
+
+    private fun searchWithGoogleLens(viewer: PhotoViewer) {
+        val rawContext = viewer.containerView?.context ?: return
+        val activity = AndroidUtilities.findActivity(rawContext)
+        val launchContext = activity ?: rawContext
+        val file = viewer.inu_getCurrentPhotoFile()
+        if (file == null) {
+            viewer.showDownloadAlert()
+            return
+        }
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                launchContext,
+                org.telegram.messenger.ApplicationLoader.getApplicationId() + ".provider",
+                file,
+            )
+            val packages = listOf("com.google.ar.lens", "com.google.android.googlequicksearchbox")
+            for (pkg in packages) {
+                val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "image/*"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (activity == null) {
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    setPackage(pkg)
+                }
+                try {
+                    launchContext.startActivity(intent)
+                    return
+                } catch (_: android.content.ActivityNotFoundException) {
+                    // try next Lens package
+                }
+            }
+            BulletinFactory.of(viewer.containerView, null)
+                .createErrorBulletin(LocaleController.getString(R.string.InuGoogleLensUnavailable))
+                .show()
+        } catch (e: Exception) {
+            FileLog.e(e)
         }
     }
 

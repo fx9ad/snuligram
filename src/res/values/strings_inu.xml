@@ -1108,4 +1108,7 @@
     <string name="InuCrossAccountForwardDone">Forwarded via %1$s</string>
     <string name="InuCrossAccountForwardFailed">Couldn\'t forward via %1$s: %2$s</string>
     <string name="InuCrossAccountForwardNotDelivered">messages didn\'t reach the other account</string>
+    <string name="InuSearchWithGoogleLens">Search with Google Lens</string>
+    <string name="InuGoogleLensUnavailable">Google Lens is not installed</string>
+    <string name="InuDownloadingToShare">Downloading media to share…</string>
 </resources>

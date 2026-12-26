@@ -526,3 +526,4 @@ bugfix/jni-native-leaks.patch
 bugfix/webm-encoder-leaks.patch
 feature/snuligram.patch
 feature/snuligram-fixes.patch
+bugfix/camera-anr-and-download-stall.patch

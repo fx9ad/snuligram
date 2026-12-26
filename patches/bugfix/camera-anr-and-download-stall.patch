@@ -1,0 +1,352 @@
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
+index 5dad3bf..6037440 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
+@@ -1708,14 +1708,22 @@ public class FileLoadOperation {
+                                         }
+                                     }
+                                 }
++                                File parentDir = cacheFileFinal.getParentFile();
++                                if (parentDir != null && !parentDir.exists()) {
++                                    parentDir.mkdirs();
++                                }
+                                 renameResult = cacheFileTempLocal.renameTo(cacheFileFinal);
+                             } catch (Exception e) {
+                                 renameResult = false;
+                                 FileLog.e(e);
+                             }
+                         }
+-                        if (!renameResult && renameRetryCount == 3) {
++                        if (!renameResult && renameRetryCount >= 2) {
+                             try {
++                                File parentDir = cacheFileFinal.getParentFile();
++                                if (parentDir != null && !parentDir.exists()) {
++                                    parentDir.mkdirs();
++                                }
+                                 renameResult = AndroidUtilities.copyFile(cacheFileTempLocal, cacheFileFinal);
+                                 if (renameResult) {
+                                     cacheFileTempLocal.delete();
+@@ -2149,7 +2157,8 @@ public class FileLoadOperation {
+                 }
+             }
+         } else {
+-            if (error.text.contains("LIMIT_INVALID") && !requestInfo.forceSmallChunk) {
++            String errText = error.text != null ? error.text : "";
++            if (errText.contains("LIMIT_INVALID") && !requestInfo.forceSmallChunk) {
+                 if (requestInfo.whenCancelled != null) {
+                     requestInfo.whenCancelled.run();
+                 }
+@@ -2160,8 +2169,8 @@ public class FileLoadOperation {
+                     currentMaxDownloadRequests = 4;
+                 }
+                 startDownloadRequest(requestInfo.connectionType);
+-            } else if (error.text.contains("FILE_MIGRATE_")) {
+-                String errorMsg = error.text.replace("FILE_MIGRATE_", "");
++            } else if (errText.contains("FILE_MIGRATE_")) {
++                String errorMsg = errText.replace("FILE_MIGRATE_", "");
+                 Scanner scanner = new Scanner(errorMsg);
+                 scanner.useDelimiter("");
+                 Integer val;
+@@ -2178,7 +2187,7 @@ public class FileLoadOperation {
+                     clearOperation(requestInfo, false, false);
+                     startDownloadRequest(requestInfo.connectionType);
+                 }
+-            } else if (error.text.contains("OFFSET_INVALID")) {
++            } else if (errText.contains("OFFSET_INVALID")) {
+                 if (downloadedBytes % currentDownloadChunkSize == 0) {
+                     try {
+                         onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
+@@ -2189,18 +2198,18 @@ public class FileLoadOperation {
+                 } else {
+                     onFail(false, 0);
+                 }
+-            } else if (error.text.contains("RETRY_LIMIT")) {
++            } else if (errText.contains("RETRY_LIMIT")) {
+                 onFail(false, 2);
+             } else {
+                 if (BuildVars.LOGS_ENABLED) {
+                     if (location != null) {
+                         if (location instanceof TLRPC.TL_inputPeerPhotoFileLocation) {
+-                            FileLog.e(error.text + " " + location + " peer_did = " + DialogObject.getPeerDialogId(((TLRPC.TL_inputPeerPhotoFileLocation) location).peer) + " peer_access_hash=" + ((TLRPC.TL_inputPeerPhotoFileLocation) location).peer.access_hash + " photo_id=" + ((TLRPC.TL_inputPeerPhotoFileLocation) location).photo_id + " big=" + ((TLRPC.TL_inputPeerPhotoFileLocation) location).big);
++                            FileLog.e(errText + " " + location + " peer_did = " + DialogObject.getPeerDialogId(((TLRPC.TL_inputPeerPhotoFileLocation) location).peer) + " peer_access_hash=" + ((TLRPC.TL_inputPeerPhotoFileLocation) location).peer.access_hash + " photo_id=" + ((TLRPC.TL_inputPeerPhotoFileLocation) location).photo_id + " big=" + ((TLRPC.TL_inputPeerPhotoFileLocation) location).big);
+                         } else {
+-                            FileLog.e(error.text + " " + location + " id = " + location.id + " local_id = " + location.local_id + " access_hash = " + location.access_hash + " volume_id = " + location.volume_id + " secret = " + location.secret);
++                            FileLog.e(errText + " " + location + " id = " + location.id + " local_id = " + location.local_id + " access_hash = " + location.access_hash + " volume_id = " + location.volume_id + " secret = " + location.secret);
+                         }
+                     } else if (webLocation != null) {
+-                        FileLog.e(error.text + " " + webLocation + " id = " + fileName);
++                        FileLog.e(errText + " " + webLocation + " id = " + fileName);
+                     }
+                 }
+                 onFail(false, 0);
+@@ -2313,7 +2322,7 @@ public class FileLoadOperation {
+         if (!preloadChanged && isPreloadVideoOperation) {
+             requestedBytesCount = totalPreloadedBytes;
+         } else if (notLoadedBytesRanges == null) {
+-            requestedBytesCount = downloadedBytes = minOffset;
++            requestedBytesCount = downloadedBytes = minOffset != Long.MAX_VALUE ? Math.min(downloadedBytes, minOffset) : downloadedBytes;
+         }
+     }
+ 
+@@ -2338,6 +2347,10 @@ public class FileLoadOperation {
+     }
+ 
+     protected void startDownloadRequest(int useConnectionType) {
++        inu_startDownloadRequest(useConnectionType, false);
++    }
++
++    private void inu_startDownloadRequest(int useConnectionType, boolean retriedMissingRanges) {
+         Utilities.stageQueue.cancelRunnable(pacedDownloadRequest);
+         if (BuildVars.DEBUG_PRIVATE_VERSION) {
+             if (Utilities.stageQueue != null && Utilities.stageQueue.isReady() && Thread.currentThread() != Utilities.stageQueue) {
+@@ -2619,9 +2632,20 @@ public class FileLoadOperation {
+                         requestInfo.whenCancelled.run();
+                     }
+                     if (error.code == -2000) {
++                        boolean wasCancelledIntentionally = requestInfo.cancelling || requestInfo.cancelled;
+                         requestInfos.remove(requestInfo);
+-                        requestedBytesCount -= requestInfo.chunkSize;
+-                        removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                        AndroidUtilities.runOnUIThread(() -> uiRequestTokens.remove((Integer) requestInfo.requestToken));
++                        if (!wasCancelledIntentionally && state == stateDownloading && !paused) {
++                            if (notRequestedBytesRanges != null) {
++                                removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                            } else {
++                                clearOperation(null, false, false);
++                            }
++                            startDownloadRequest(connectionType);
++                        } else {
++                            requestedBytesCount = Math.max(0, requestedBytesCount - requestInfo.chunkSize);
++                            removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                        }
+                         return;
+                     } else if (FileRefController.isFileRefError(error.text)) {
+                         requestReference(requestInfo);
+@@ -2699,6 +2723,14 @@ public class FileLoadOperation {
+                                 }
+                             }
+                         }, null, null, 0, this.datacenterId, ConnectionsManager.ConnectionTypeGeneric, true);
++                    } else if (!requestInfo.cancelling && !requestInfo.cancelled && state == stateDownloading && !paused) {
++                        requestInfos.remove(requestInfo);
++                        AndroidUtilities.runOnUIThread(() -> uiRequestTokens.remove((Integer) requestInfo.requestToken));
++                        if (notRequestedBytesRanges != null) {
++                            removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                        } else {
++                            clearOperation(null, false, false);
++                        }
+                     }
+                 } else {
+                     if (response instanceof TLRPC.TL_upload_file) {
+@@ -2747,6 +2779,35 @@ public class FileLoadOperation {
+                 Utilities.stageQueue.postRunnable(pacedDownloadRequest, downloadRequestPacer.remainingDelay(now));
+             }
+         }
++        if (state == stateDownloading && !paused && !isPreloadVideoOperation && requestInfos.isEmpty() && delayedRequestInfos.isEmpty() && !requestingReference && !reuploadingCdn) {
++            if (notLoadedBytesRanges != null) {
++                if (notLoadedBytesRanges.isEmpty()) {
++                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
++                    return;
++                }
++                if (!retriedMissingRanges && notRequestedBytesRanges != null && notRequestedBytesRanges.isEmpty()) {
++                    for (int i = 0; i < notLoadedBytesRanges.size(); i++) {
++                        Range r = notLoadedBytesRanges.get(i);
++                        notRequestedBytesRanges.add(new Range(r.start, r.end));
++                    }
++                    inu_startDownloadRequest(useConnectionType, true);
++                    return;
++                }
++            } else if (totalBytesCount > 0) {
++                if (downloadedBytes >= totalBytesCount) {
++                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
++                    return;
++                }
++                if (!retriedMissingRanges && requestedBytesCount >= totalBytesCount) {
++                    requestedBytesCount = downloadedBytes;
++                    inu_startDownloadRequest(useConnectionType, true);
++                    return;
++                }
++            }
++        }
++        if (state == stateDownloading && !paused && (!requestInfos.isEmpty() || !delayedRequestInfos.isEmpty() || requestingReference || reuploadingCdn)) {
++            inu_resetStallWatchdog();
++        }
+     }
+ 
+     public void setDelegate(FileLoadOperationDelegate delegate) {
+@@ -2832,7 +2893,7 @@ public class FileLoadOperation {
+     }
+ 
+     private void inu_onDownloadStallTimeout() {
+-        if (state != stateDownloading || paused || requestingReference || reuploadingCdn || requestInfos == null || requestInfos.isEmpty()) {
++        if (state != stateDownloading || paused || isPreloadVideoOperation || requestInfos == null) {
+             return;
+         }
+         long elapsed = SystemClock.elapsedRealtime() - inu_lastActivityTime;
+@@ -2843,6 +2904,8 @@ public class FileLoadOperation {
+         if (BuildVars.LOGS_ENABLED) {
+             FileLog.d("download stall watchdog restarting " + requestInfos.size() + " requests for " + fileName);
+         }
++        requestingReference = false;
++        reuploadingCdn = false;
+         int dcId = isCdn ? cdnDatacenterId : datacenterId;
+         for (int a = 0; a < requestInfos.size(); a++) {
+             RequestInfo info = requestInfos.get(a);
+@@ -2851,6 +2914,12 @@ public class FileLoadOperation {
+             }
+         }
+         clearOperation(null, false, false);
+-        startDownloadRequest(-1);
++        if (notLoadedBytesRanges != null && notRequestedBytesRanges != null && notRequestedBytesRanges.isEmpty() && !notLoadedBytesRanges.isEmpty()) {
++            for (int i = 0; i < notLoadedBytesRanges.size(); i++) {
++                Range r = notLoadedBytesRanges.get(i);
++                notRequestedBytesRanges.add(new Range(r.start, r.end));
++            }
++        }
++        inu_startDownloadRequest(-1, false);
+     }
+ }
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java b/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java
+index 88e1d7c..c7ebb3f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java
+@@ -409,71 +409,83 @@ public class CameraController implements MediaRecorder.OnInfoListener {
+             Camera camera = info.camera;
+             try {
+                 camera.takePicture(null, null, (data, camera1) -> {
+-                    Bitmap bitmap = null;
+-                    int orientation = 0;
+-                    int size = (int) (AndroidUtilities.getPhotoSize() / AndroidUtilities.density);
+-                    String key = String.format(Locale.US, "%s@%d_%d", Utilities.MD5(path.getAbsolutePath()), size, size);
+-                    try {
+-                        BitmapFactory.Options options = new BitmapFactory.Options();
+-                        options.inJustDecodeBounds = true;
+-                        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+-                        //                    float scaleFactor = Math.max((float) options.outWidth / AndroidUtilities.getPhotoSize(), (float) options.outHeight / AndroidUtilities.getPhotoSize());
+-                        //                    if (scaleFactor < 1) {
+-                        //                        scaleFactor = 1;
+-                        //                    }
+-                        options.inJustDecodeBounds = false;
+-                        //    options.inSampleSize = (int) scaleFactor;
+-                        options.inPurgeable = true;
+-                        bitmap = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+-                    } catch (Throwable e) {
+-                        FileLog.e(e);
+-                    }
+-                    try {
+-                        orientation = getOrientation(data);
+-                        if (info.frontCamera != 0 && flipFront) {
++                    Utilities.globalQueue.postRunnable(() -> {
++                        Bitmap bitmap = null;
++                        int orientation = 0;
++                        int size = (int) (AndroidUtilities.getPhotoSize() / AndroidUtilities.density);
++                        String key = String.format(Locale.US, "%s@%d_%d", Utilities.MD5(path.getAbsolutePath()), size, size);
++                        if (data != null && data.length > 0) {
+                             try {
+-                                Matrix matrix = new Matrix();
+-                                if (!ignoreOrientation && orientation != -1) {
+-                                    matrix.setRotate(orientation);
++                                BitmapFactory.Options options = new BitmapFactory.Options();
++                                options.inJustDecodeBounds = true;
++                                BitmapFactory.decodeByteArray(data, 0, data.length, options);
++                                int targetSize = (info.frontCamera != 0 && flipFront) ? AndroidUtilities.getPhotoSize(true) : size;
++                                int maxDim = Math.max(options.outWidth, options.outHeight);
++                                int sampleSize = 1;
++                                while (targetSize > 0 && maxDim / (sampleSize * 2) >= targetSize) {
++                                    sampleSize *= 2;
+                                 }
+-                                orientation = 0;
+-                                matrix.postScale(-1, 1);
+-                                int width = bitmap.getWidth();
+-                                int height = bitmap.getHeight();
+-                                Bitmap scaled = Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, true);
+-                                if (scaled != bitmap) {
+-                                    bitmap.recycle();
++                                options.inJustDecodeBounds = false;
++                                options.inSampleSize = sampleSize;
++                                options.inPurgeable = true;
++                                bitmap = BitmapFactory.decodeByteArray(data, 0, data.length, options);
++                            } catch (Throwable e) {
++                                FileLog.e(e);
++                            }
++                            try {
++                                orientation = getOrientation(data);
++                                if (info.frontCamera != 0 && flipFront && bitmap != null) {
++                                    try {
++                                        Matrix matrix = new Matrix();
++                                        if (!ignoreOrientation && orientation != -1) {
++                                            matrix.setRotate(orientation);
++                                        }
++                                        orientation = 0;
++                                        matrix.postScale(-1, 1);
++                                        int width = bitmap.getWidth();
++                                        int height = bitmap.getHeight();
++                                        Bitmap scaled = Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, true);
++                                        if (scaled != bitmap) {
++                                            bitmap.recycle();
++                                        }
++                                        try (FileOutputStream outputStream = new FileOutputStream(path)) {
++                                            scaled.compress(Bitmap.CompressFormat.JPEG, 85, outputStream);
++                                            outputStream.flush();
++                                            outputStream.getFD().sync();
++                                        }
++                                        if (scaled != null) {
++                                            ImageLoader.getInstance().putImageToCache(new BitmapDrawable(scaled), key, false);
++                                        }
++                                        final int resultOrientation = orientation;
++                                        AndroidUtilities.runOnUIThread(() -> {
++                                            if (callback != null) {
++                                                callback.run(resultOrientation);
++                                            }
++                                        });
++                                        return;
++                                    } catch (Throwable e) {
++                                        FileLog.e(e);
++                                    }
+                                 }
+-                                FileOutputStream outputStream = new FileOutputStream(path);
+-                                scaled.compress(Bitmap.CompressFormat.JPEG, 80, outputStream);
+-                                outputStream.flush();
+-                                outputStream.getFD().sync();
+-                                outputStream.close();
+-                                if (scaled != null) {
+-                                    ImageLoader.getInstance().putImageToCache(new BitmapDrawable(scaled), key, false);
++                                try (FileOutputStream outputStream = new FileOutputStream(path)) {
++                                    outputStream.write(data);
++                                    outputStream.flush();
++                                    outputStream.getFD().sync();
+                                 }
+-                                if (callback != null) {
+-                                    callback.run(orientation);
++                                if (bitmap != null) {
++                                    ImageLoader.getInstance().putImageToCache(new BitmapDrawable(bitmap), key, false);
+                                 }
+-                                return;
+-                            } catch (Throwable e) {
++                            } catch (Exception e) {
+                                 FileLog.e(e);
+                             }
+                         }
+-                        FileOutputStream outputStream = new FileOutputStream(path);
+-                        outputStream.write(data);
+-                        outputStream.flush();
+-                        outputStream.getFD().sync();
+-                        outputStream.close();
+-                        if (bitmap != null) {
+-                            ImageLoader.getInstance().putImageToCache(new BitmapDrawable(bitmap), key, false);
+-                        }
+-                    } catch (Exception e) {
+-                        FileLog.e(e);
+-                    }
+-                    if (callback != null) {
+-                        callback.run(orientation);
+-                    }
++                        final int resultOrientation = orientation;
++                        AndroidUtilities.runOnUIThread(() -> {
++                            if (callback != null) {
++                                callback.run(resultOrientation);
++                            }
++                        });
++                    });
+                 });
+                 return true;
+             } catch (Exception e) {

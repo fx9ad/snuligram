@@ -77,31 +77,73 @@ object MediaPickerHelper {
         if (uris.isEmpty()) return false
         Utilities.globalQueue.postRunnable {
             val entries = ArrayList<MediaController.PhotoEntry>()
+            val docUris = ArrayList<Uri>()
             for (uri in uris) {
                 try {
-                    buildEntry(uri)?.let { entries.add(it) }
+                    val entry = buildEntry(uri)
+                    if (entry != null) {
+                        entries.add(entry)
+                    } else {
+                        docUris.add(uri)
+                    }
                 } catch (e: Exception) {
                     FileLog.e(e)
+                    docUris.add(uri)
                 }
             }
-            AndroidUtilities.runOnUIThread { presentEntries(fragment, entries) }
+            AndroidUtilities.runOnUIThread {
+                if (fragment.parentActivity == null) return@runOnUIThread
+                if (entries.isNotEmpty()) {
+                    presentEntries(fragment, entries)
+                }
+                if (docUris.isNotEmpty()) {
+                    fragment.inu_sendPickedDocuments(docUris)
+                }
+                if (entries.isEmpty() && docUris.isEmpty()) {
+                    BulletinFactory.of(fragment)
+                        .createErrorBulletin(LocaleController.getString(R.string.UnsupportedAttachment))
+                        .show()
+                }
+            }
         }
         return true
     }
 
     private fun buildEntry(uri: Uri): MediaController.PhotoEntry? {
-        val mime = ApplicationLoader.applicationContext.contentResolver.getType(uri) ?: ""
-        val isVideo = mime.startsWith("video/")
+        val resolver = ApplicationLoader.applicationContext.contentResolver
+        val mime = (resolver.getType(uri) ?: "").lowercase()
+        val fileName = MediaController.getFileName(uri) ?: ""
+        val fileExt = fileName.substringAfterLast('.', "").lowercase()
+        val isVideoExt = fileExt in setOf("mp4", "mkv", "mov", "webm", "3gp", "m4v", "avi")
+        val isImageExt = fileExt in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp")
+        val isVideo = mime.startsWith("video/") || (mime.isEmpty() || mime == "application/octet-stream") && isVideoExt
+        val isImage = mime.startsWith("image/") || (mime.isEmpty() || mime == "application/octet-stream") && isImageExt
+        if (!isVideo && !isImage) {
+            return null
+        }
         val ext = when {
-            isVideo -> "mp4"
-            mime == "image/png" -> "png"
-            mime == "image/webp" -> "webp"
-            mime == "image/gif" -> "gif"
-            else -> "jpg"
+            isVideo -> fileExt.ifEmpty { "mp4" }
+            mime == "image/png" || fileExt == "png" -> "png"
+            mime == "image/webp" || fileExt == "webp" -> "webp"
+            mime == "image/gif" || fileExt == "gif" -> "gif"
+            else -> fileExt.ifEmpty { "jpg" }
         }
         val path = MediaController.copyFileToCache(uri, ext, if (isVideo) FileLoader.DEFAULT_MAX_FILE_SIZE else -1L)
             ?: return null
-        return if (isVideo) buildVideoEntry(path) else buildPhotoEntry(path)
+        if (isVideo) {
+            val videoEntry = buildVideoEntry(path)
+            if (videoEntry == null) {
+                File(path).delete()
+            }
+            return videoEntry
+        }
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, options)
+        if (options.outWidth <= 0 || options.outHeight <= 0) {
+            File(path).delete()
+            return null
+        }
+        return buildPhotoEntry(path)
     }
 
     private fun buildPhotoEntry(path: String): MediaController.PhotoEntry {
@@ -126,6 +168,7 @@ object MediaPickerHelper {
 
     private fun buildVideoEntry(path: String): MediaController.PhotoEntry? {
         var duration = 0
+        var retrieverBitmap: Bitmap? = null
         var retriever: MediaMetadataRetriever? = null
         try {
             retriever = MediaMetadataRetriever()
@@ -133,6 +176,8 @@ object MediaPickerHelper {
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.let {
                 duration = ceil(it.toLong() / 1000.0).toInt()
             }
+            retrieverBitmap = SendMessagesHelper.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND)
+                ?: retriever.getFrameAtTime()
         } catch (e: Exception) {
             FileLog.e(e)
         } finally {
@@ -142,8 +187,7 @@ object MediaPickerHelper {
                 FileLog.e(e)
             }
         }
-        val bitmap = SendMessagesHelper.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND)
-            ?: return null
+        val bitmap = retrieverBitmap ?: return null
         val fileName = Integer.MIN_VALUE.toString() + "_" + SharedConfig.getLastLocalId() + ".jpg"
         val cacheFile = File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), fileName)
         try {

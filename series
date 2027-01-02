@@ -527,3 +527,4 @@ bugfix/webm-encoder-leaks.patch
 feature/snuligram.patch
 feature/snuligram-fixes.patch
 bugfix/camera-anr-and-download-stall.patch
+bugfix/snuligram-camera-download-picker.patch

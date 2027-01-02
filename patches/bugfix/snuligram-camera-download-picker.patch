@@ -1,0 +1,650 @@
+diff --git a/TMessagesProj/jni/utilities.cpp b/TMessagesProj/jni/utilities.cpp
+index 2958238..ad30f30 100644
+--- a/TMessagesProj/jni/utilities.cpp
++++ b/TMessagesProj/jni/utilities.cpp
+@@ -21,7 +21,7 @@ extern "C" JNIEXPORT jstring Java_org_telegram_messenger_Utilities_readlink(JNIE
+ 
+ extern "C" JNIEXPORT jstring Java_org_telegram_messenger_Utilities_readlinkFd(JNIEnv *env, jclass clazz, int fd) {
+     std::string path = "/proc/self/fd/";
+-    path += fd;
++    path += std::to_string(fd);
+     ssize_t result = readlink(path.c_str(), buf, PATH_MAX);
+     jstring value = 0;
+     if (result != -1) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java b/TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java
+index b36fe07..043a7a6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java
+@@ -76,6 +76,7 @@ public class DownloadController extends BaseController implements NotificationCe
+     private SparseArray<String> observersByTag = new SparseArray<>();
+     private boolean listenerInProgress = false;
+     private HashMap<String, FileDownloadProgressListener> addLaterArray = new HashMap<>();
++    private HashMap<FileDownloadProgressListener, MessageObject> addLaterMessages = new HashMap<>();
+     private ArrayList<FileDownloadProgressListener> deleteLaterArray = new ArrayList<>();
+     private int lastTag = 0;
+ 
+@@ -1240,6 +1241,11 @@ public class DownloadController extends BaseController implements NotificationCe
+     public void addLoadingFileObserver(String fileName, MessageObject messageObject, FileDownloadProgressListener observer) {
+         if (listenerInProgress) {
+             addLaterArray.put(fileName, observer);
++            if (messageObject != null) {
++                addLaterMessages.put(observer, messageObject);
++            } else {
++                addLaterMessages.remove(observer);
++            }
+             return;
+         }
+         removeLoadingFileObserver(observer);
+@@ -1289,9 +1295,11 @@ public class DownloadController extends BaseController implements NotificationCe
+ 
+     private void processLaterArrays() {
+         for (HashMap.Entry<String, FileDownloadProgressListener> listener : addLaterArray.entrySet()) {
+-            addLoadingFileObserver(listener.getKey(), listener.getValue());
++            FileDownloadProgressListener obs = listener.getValue();
++            addLoadingFileObserver(listener.getKey(), addLaterMessages.get(obs), obs);
+         }
+         addLaterArray.clear();
++        addLaterMessages.clear();
+         for (FileDownloadProgressListener listener : deleteLaterArray) {
+             removeLoadingFileObserver(listener);
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
+index 6037440..72307f8 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java
+@@ -1753,7 +1753,11 @@ public class FileLoadOperation {
+                         } else {
+                             cacheFileFinalReady = true;
+                             if (pathSaveData != null && cacheFileFinal.exists()) {
+-                                delegate.saveFilePath(pathSaveData, cacheFileFinal);
++                                try {
++                                    delegate.saveFilePath(pathSaveData, cacheFileFinal);
++                                } catch (Throwable e) {
++                                    FileLog.e(e);
++                                }
+                             }
+                         }
+                     } else {
+@@ -2162,7 +2166,11 @@ public class FileLoadOperation {
+                 if (requestInfo.whenCancelled != null) {
+                     requestInfo.whenCancelled.run();
+                 }
+-                removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                if (notRequestedBytesRanges != null) {
++                    removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
++                } else {
++                    clearOperation(null, false, false);
++                }
+                 if (!forceSmallChunk) {
+                     forceSmallChunk = true;
+                     currentDownloadChunkSize =  1024 * 32;
+@@ -2360,8 +2368,9 @@ public class FileLoadOperation {
+         if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
+             FileLog.d(fileName + " startDownloadRequest");
+         }
++        boolean inu_deadlockedSequential = notLoadedBytesRanges == null && requestInfos.isEmpty() && !delayedRequestInfos.isEmpty() && totalBytesCount > 0 && downloadedBytes < totalBytesCount;
+         if (paused || reuploadingCdn || state != stateDownloading || requestingReference ||
+-                (!isStory && streamPriorityStartOffset == 0 && (!nextPartWasPreloaded && (requestInfos.size() + delayedRequestInfos.size() >= currentMaxDownloadRequests))) ||
++                (!isStory && !inu_deadlockedSequential && streamPriorityStartOffset == 0 && (!nextPartWasPreloaded && (requestInfos.size() + delayedRequestInfos.size() >= currentMaxDownloadRequests))) ||
+                 (isPreloadVideoOperation && (requestedBytesCount > preloadMaxBytes || moovFound != 0 && requestInfos.size() > 0))) {
+             if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
+                 FileLog.d(fileName + " can't start request wrong state: paused=" + paused + " reuploadingCdn=" + reuploadingCdn + " state=" + state + " requestingReference=" + requestingReference);
+@@ -2465,6 +2474,9 @@ public class FileLoadOperation {
+                         break;
+                     }
+                 } else {
++                    if (requestInfos.isEmpty() && !delayedRequestInfos.isEmpty() && totalBytesCount > 0 && requestedBytesCount >= totalBytesCount && downloadedBytes < totalBytesCount && !inu_hasDelayedForOffset(downloadedBytes)) {
++                        requestedBytesCount = downloadedBytes;
++                    }
+                     downloadOffset = requestedBytesCount;
+                 }
+             }
+@@ -2779,30 +2791,36 @@ public class FileLoadOperation {
+                 Utilities.stageQueue.postRunnable(pacedDownloadRequest, downloadRequestPacer.remainingDelay(now));
+             }
+         }
+-        if (state == stateDownloading && !paused && !isPreloadVideoOperation && requestInfos.isEmpty() && delayedRequestInfos.isEmpty() && !requestingReference && !reuploadingCdn) {
+-            if (notLoadedBytesRanges != null) {
+-                if (notLoadedBytesRanges.isEmpty()) {
+-                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
+-                    return;
+-                }
+-                if (!retriedMissingRanges && notRequestedBytesRanges != null && notRequestedBytesRanges.isEmpty()) {
+-                    for (int i = 0; i < notLoadedBytesRanges.size(); i++) {
+-                        Range r = notLoadedBytesRanges.get(i);
+-                        notRequestedBytesRanges.add(new Range(r.start, r.end));
++        if (state == stateDownloading && !paused && !isPreloadVideoOperation && requestInfos.isEmpty() && !requestingReference && !reuploadingCdn) {
++            if (delayedRequestInfos.isEmpty()) {
++                if (notLoadedBytesRanges != null) {
++                    if (notLoadedBytesRanges.isEmpty()) {
++                        onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
++                        return;
++                    }
++                    if (!retriedMissingRanges && notRequestedBytesRanges != null && notRequestedBytesRanges.isEmpty()) {
++                        for (int i = 0; i < notLoadedBytesRanges.size(); i++) {
++                            Range r = notLoadedBytesRanges.get(i);
++                            notRequestedBytesRanges.add(new Range(r.start, r.end));
++                        }
++                        inu_startDownloadRequest(useConnectionType, true);
++                        return;
++                    }
++                } else if (totalBytesCount > 0) {
++                    if (downloadedBytes >= totalBytesCount) {
++                        onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
++                        return;
++                    }
++                    if (!retriedMissingRanges && requestedBytesCount >= totalBytesCount) {
++                        requestedBytesCount = downloadedBytes;
++                        inu_startDownloadRequest(useConnectionType, true);
++                        return;
+                     }
+-                    inu_startDownloadRequest(useConnectionType, true);
+-                    return;
+-                }
+-            } else if (totalBytesCount > 0) {
+-                if (downloadedBytes >= totalBytesCount) {
+-                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
+-                    return;
+-                }
+-                if (!retriedMissingRanges && requestedBytesCount >= totalBytesCount) {
+-                    requestedBytesCount = downloadedBytes;
+-                    inu_startDownloadRequest(useConnectionType, true);
+-                    return;
+                 }
++            } else if (notLoadedBytesRanges == null && !requestingCdnOffsets && totalBytesCount > 0 && downloadedBytes < totalBytesCount && !inu_hasDelayedForOffset(downloadedBytes) && requestedBytesCount >= totalBytesCount && !retriedMissingRanges) {
++                requestedBytesCount = downloadedBytes;
++                inu_startDownloadRequest(useConnectionType, true);
++                return;
+             }
+         }
+         if (state == stateDownloading && !paused && (!requestInfos.isEmpty() || !delayedRequestInfos.isEmpty() || requestingReference || reuploadingCdn)) {
+@@ -2866,6 +2884,18 @@ public class FileLoadOperation {
+         return isStory && !DownloadSpeedEstimator.isFast() ? 256 * 1024 : 1024 * 1024;
+     }
+ 
++    private boolean inu_hasDelayedForOffset(long offset) {
++        if (delayedRequestInfos == null) {
++            return false;
++        }
++        for (int i = 0; i < delayedRequestInfos.size(); i++) {
++            if (delayedRequestInfos.get(i).offset == offset) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     private long inu_getUnloadedOverlap(ArrayList<Range> ranges, long start, long end) {
+         if (ranges == null || end <= start) {
+             return Math.max(0, end - start);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
+index 7ec7f30..5387565 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
+@@ -6585,23 +6585,28 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+         }
+         try {
+             String result = null;
+-            if (uri.getScheme().equals("content")) {
++            if ("content".equals(uri.getScheme())) {
+                 try (Cursor cursor = ApplicationLoader.applicationContext.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+-                    if (cursor.moveToFirst()) {
+-                        result = cursor.getString(cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME));
++                    if (cursor != null && cursor.moveToFirst()) {
++                        int col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
++                        if (col >= 0) {
++                            result = cursor.getString(col);
++                        }
+                     }
+                 } catch (Exception e) {
+                     FileLog.e(e);
+                 }
+             }
+-            if (result == null) {
++            if (result == null || result.isEmpty()) {
+                 result = uri.getPath();
+-                int cut = result.lastIndexOf('/');
+-                if (cut != -1) {
+-                    result = result.substring(cut + 1);
++                if (result != null) {
++                    int cut = result.lastIndexOf('/');
++                    if (cut != -1) {
++                        result = result.substring(cut + 1);
++                    }
+                 }
+             }
+-            return result;
++            return result != null ? result : "";
+         } catch (Exception e) {
+             FileLog.e(e);
+         }
+@@ -6650,10 +6655,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+         File f = null;
+         try {
+             String name = FileLoader.fixFileName(getFileName(uri));
+-            if (name == null) {
++            if (name == null || name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+                 int id = SharedConfig.getLastLocalId();
+                 SharedConfig.saveConfig();
+-                name = String.format(Locale.US, "%d.%s", id, ext);
++                String safeExt = (ext != null && !ext.isEmpty()) ? ext : "file";
++                name = String.format(Locale.US, "%d.%s", id, safeExt);
+             }
+             f = AndroidUtilities.getSharingDirectory();
+             f.mkdirs();
+@@ -6676,6 +6682,19 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+                 count++;
+             } while (f.exists());
+             inputStream = ApplicationLoader.applicationContext.getContentResolver().openInputStream(uri);
++            if (inputStream == null) {
++                try {
++                    android.content.res.AssetFileDescriptor afd = ApplicationLoader.applicationContext.getContentResolver().openAssetFileDescriptor(uri, "r");
++                    if (afd != null) {
++                        inputStream = afd.createInputStream();
++                    }
++                } catch (Exception e) {
++                    FileLog.e(e);
++                }
++            }
++            if (inputStream == null) {
++                return null;
++            }
+             if (inputStream instanceof FileInputStream) {
+                 FileInputStream fileInputStream = (FileInputStream) inputStream;
+                 try {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java b/TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java
+index ce5e337..6686b44 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java
+@@ -9515,8 +9515,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
+                 return ERROR_TYPE_FILE_TOO_LARGE;
+             }
+             boolean hasExt = false;
+-            if (mime != null) {
+-                extension = myMime.getExtensionFromMimeType(mime);
++            String effectiveMime = mime;
++            if (effectiveMime == null) {
++                effectiveMime = ApplicationLoader.applicationContext.getContentResolver().getType(uri);
++            }
++            if (effectiveMime != null) {
++                extension = myMime.getExtensionFromMimeType(effectiveMime);
+             }
+             if (extension == null) {
+                 extension = "txt";
+@@ -9816,20 +9820,31 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
+ 
+     private static boolean checkFileSize(AccountInstance accountInstance, Uri uri) {
+         long len = 0;
++        AssetFileDescriptor assetFileDescriptor = null;
+         try {
+-            AssetFileDescriptor assetFileDescriptor = ApplicationLoader.applicationContext.getContentResolver().openAssetFileDescriptor(uri, "r", null);
++            assetFileDescriptor = ApplicationLoader.applicationContext.getContentResolver().openAssetFileDescriptor(uri, "r", null);
+             if (assetFileDescriptor != null) {
+                 len = assetFileDescriptor.getLength();
+             }
+-            Cursor cursor = ApplicationLoader.applicationContext.getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null);
+-            int sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE);
+-            cursor.moveToFirst();
+-            len = cursor.getLong(sizeIndex);
+-            cursor.close();
++            try (Cursor cursor = ApplicationLoader.applicationContext.getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
++                if (cursor != null && cursor.moveToFirst()) {
++                    int sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE);
++                    if (sizeIndex >= 0) {
++                        len = cursor.getLong(sizeIndex);
++                    }
++                }
++            }
+         } catch (Exception e) {
+             FileLog.e(e);
++        } finally {
++            if (assetFileDescriptor != null) {
++                try {
++                    assetFileDescriptor.close();
++                } catch (Exception ignore) {
++                }
++            }
+         }
+-        if (!FileLoader.checkUploadFileSize(accountInstance.getCurrentAccount(), len)) {
++        if (len > 0 && !FileLoader.checkUploadFileSize(accountInstance.getCurrentAccount(), len)) {
+             return true;
+         }
+         return false;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java b/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java
+index c7ebb3f..02edae5 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraController.java
+@@ -94,6 +94,13 @@ public class CameraController implements MediaRecorder.OnInfoListener {
+         threadPool = new ThreadPoolExecutor(CORE_POOL_SIZE, MAX_POOL_SIZE, KEEP_ALIVE_SECONDS, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+     }
+ 
++    public void executeOnCameraThread(Runnable runnable) {
++        if (runnable == null || threadPool == null) {
++            return;
++        }
++        threadPool.execute(runnable);
++    }
++
+     public void cancelOnInitRunnable(final Runnable onInitRunnable) {
+         onFinishCameraInitRunnables.remove(onInitRunnable);
+     }
+@@ -451,7 +458,6 @@ public class CameraController implements MediaRecorder.OnInfoListener {
+                                         try (FileOutputStream outputStream = new FileOutputStream(path)) {
+                                             scaled.compress(Bitmap.CompressFormat.JPEG, 85, outputStream);
+                                             outputStream.flush();
+-                                            outputStream.getFD().sync();
+                                         }
+                                         if (scaled != null) {
+                                             ImageLoader.getInstance().putImageToCache(new BitmapDrawable(scaled), key, false);
+@@ -470,7 +476,6 @@ public class CameraController implements MediaRecorder.OnInfoListener {
+                                 try (FileOutputStream outputStream = new FileOutputStream(path)) {
+                                     outputStream.write(data);
+                                     outputStream.flush();
+-                                    outputStream.getFD().sync();
+                                 }
+                                 if (bitmap != null) {
+                                     ImageLoader.getInstance().putImageToCache(new BitmapDrawable(bitmap), key, false);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraSession.java b/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraSession.java
+index 4f6aca5..c5857ff 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraSession.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/camera/CameraSession.java
+@@ -36,23 +36,25 @@ public class CameraSession {
+     private OrientationEventListener orientationEventListener;
+     private int lastOrientation = -1;
+     private int lastDisplayOrientation = -1;
+-    private boolean isVideo;
++    private volatile boolean isVideo;
+     private final Size pictureSize;
+     private final Size previewSize;
+     private final int pictureFormat;
+-    private boolean initied;
+-    private int maxZoom;
+-    private boolean meteringAreaSupported;
+-    private int currentOrientation;
+-    private int diffOrientation;
+-    private int jpegOrientation;
+-    private boolean sameTakePictureOrientation;
++    private volatile boolean initied;
++    private volatile int maxZoom;
++    private volatile boolean meteringAreaSupported;
++    private volatile int currentOrientation;
++    private volatile int diffOrientation;
++    private volatile int jpegOrientation;
++    private volatile boolean sameTakePictureOrientation;
+     private boolean flipFront = true;
+-    public float currentZoom;
+-    private boolean optimizeForBarcode;
+-    private boolean useTorch;
++    public volatile float currentZoom;
++    private volatile boolean optimizeForBarcode;
++    private volatile boolean useTorch;
+     private boolean isRound;
+-    private boolean destroyed;
++    private volatile boolean destroyed;
++    private volatile int inu_zoomSeq;
++    private volatile int inu_orientationSeq;
+ 
+     public ArrayList<String> availableFlashModes = new ArrayList<>();
+ 
+@@ -90,11 +92,16 @@ public class CameraSession {
+                 WindowManager mgr = (WindowManager) ApplicationLoader.applicationContext.getSystemService(Context.WINDOW_SERVICE);
+                 int rotation = mgr.getDefaultDisplay().getRotation();
+                 if (lastOrientation != jpegOrientation || rotation != lastDisplayOrientation) {
+-                    if (!isVideo) {
+-                        configurePhotoCamera();
+-                    }
+                     lastDisplayOrientation = rotation;
+                     lastOrientation = jpegOrientation;
++                    if (!isVideo) {
++                        final int seq = ++inu_orientationSeq;
++                        CameraController.getInstance().executeOnCameraThread(() -> {
++                            if (!destroyed && initied && !isVideo && seq == inu_orientationSeq) {
++                                configurePhotoCamera();
++                            }
++                        });
++                    }
+                 }
+             }
+         };
+@@ -130,7 +137,11 @@ public class CameraSession {
+ 
+     public void setOptimizeForBarcode(boolean value) {
+         optimizeForBarcode = value;
+-        configurePhotoCamera();
++        CameraController.getInstance().executeOnCameraThread(() -> {
++            if (!destroyed) {
++                configurePhotoCamera();
++            }
++        });
+     }
+ 
+     public void checkFlashMode(String mode) {
+@@ -144,19 +155,24 @@ public class CameraSession {
+         } else {
+             configurePhotoCamera();
+             SharedPreferences sharedPreferences = ApplicationLoader.applicationContext.getSharedPreferences("camera", Activity.MODE_PRIVATE);
+-            sharedPreferences.edit().putString(cameraInfo.frontCamera != 0 ? "flashMode_front" : "flashMode", mode).commit();
++            sharedPreferences.edit().putString(cameraInfo.frontCamera != 0 ? "flashMode_front" : "flashMode", mode).apply();
+         }
+     }
+ 
+     public void setCurrentFlashMode(String mode) {
+         currentFlashMode = mode;
+-        if (isRound) {
+-            configureRoundCamera(false);
+-        } else {
+-            configurePhotoCamera();
+-            SharedPreferences sharedPreferences = ApplicationLoader.applicationContext.getSharedPreferences("camera", Activity.MODE_PRIVATE);
+-            sharedPreferences.edit().putString(cameraInfo.frontCamera != 0 ? "flashMode_front" : "flashMode", mode).commit();
+-        }
++        SharedPreferences sharedPreferences = ApplicationLoader.applicationContext.getSharedPreferences("camera", Activity.MODE_PRIVATE);
++        sharedPreferences.edit().putString(cameraInfo.frontCamera != 0 ? "flashMode_front" : "flashMode", mode).apply();
++        CameraController.getInstance().executeOnCameraThread(() -> {
++            if (destroyed) {
++                return;
++            }
++            if (isRound) {
++                configureRoundCamera(false);
++            } else {
++                configurePhotoCamera();
++            }
++        });
+     }
+ 
+     public void setTorchEnabled(boolean enabled) {
+@@ -164,11 +180,16 @@ public class CameraSession {
+             String beforeFlashMode = currentFlashMode;
+             currentFlashMode = enabled ? Camera.Parameters.FLASH_MODE_TORCH : Camera.Parameters.FLASH_MODE_OFF;
+             if (!TextUtils.equals(beforeFlashMode, currentFlashMode)) {
+-                if (isRound) {
+-                    configureRoundCamera(false);
+-                } else {
+-                    configurePhotoCamera();
+-                }
++                CameraController.getInstance().executeOnCameraThread(() -> {
++                    if (destroyed) {
++                        return;
++                    }
++                    if (isRound) {
++                        configureRoundCamera(false);
++                    } else {
++                        configurePhotoCamera();
++                    }
++                });
+             }
+         } catch (Exception e) {
+             FileLog.e(e);
+@@ -380,8 +401,8 @@ public class CameraSession {
+                     params.setPreviewSize(previewSize.getWidth(), previewSize.getHeight());
+                     params.setPictureSize(pictureSize.getWidth(), pictureSize.getHeight());
+                     params.setPictureFormat(pictureFormat);
+-                    params.setJpegQuality(100);
+-                    params.setJpegThumbnailQuality(100);
++                    params.setJpegQuality(92);
++                    params.setJpegThumbnailQuality(85);
+                     maxZoom = params.getMaxZoom();
+                     params.setZoom((int) (currentZoom * maxZoom));
+ 
+@@ -434,40 +455,45 @@ public class CameraSession {
+     }
+ 
+     public void focusToRect(Rect focusRect, Rect meteringRect) {
+-        try {
+-            Camera camera = cameraInfo.camera;
+-            if (camera != null) {
+-                camera.cancelAutoFocus();
+-                Camera.Parameters parameters = null;
+-                try {
+-                    parameters = camera.getParameters();
+-                } catch (Exception e) {
+-                    FileLog.e(e);
+-                }
+-
+-                if (parameters != null) {
+-                    parameters.setFocusMode(Camera.Parameters.FOCUS_MODE_AUTO);
+-                    ArrayList<Camera.Area> meteringAreas = new ArrayList<>();
+-                    meteringAreas.add(new Camera.Area(focusRect, 1000));
+-                    parameters.setFocusAreas(meteringAreas);
+-
+-                    if (meteringAreaSupported) {
+-                        meteringAreas = new ArrayList<>();
+-                        meteringAreas.add(new Camera.Area(meteringRect, 1000));
+-                        parameters.setMeteringAreas(meteringAreas);
+-                    }
+-
++        CameraController.getInstance().executeOnCameraThread(() -> {
++            if (destroyed) {
++                return;
++            }
++            try {
++                Camera camera = cameraInfo.camera;
++                if (camera != null) {
++                    camera.cancelAutoFocus();
++                    Camera.Parameters parameters = null;
+                     try {
+-                        camera.setParameters(parameters);
+-                        camera.autoFocus(autoFocusCallback);
++                        parameters = camera.getParameters();
+                     } catch (Exception e) {
+                         FileLog.e(e);
+                     }
++
++                    if (parameters != null) {
++                        parameters.setFocusMode(Camera.Parameters.FOCUS_MODE_AUTO);
++                        ArrayList<Camera.Area> meteringAreas = new ArrayList<>();
++                        meteringAreas.add(new Camera.Area(focusRect, 1000));
++                        parameters.setFocusAreas(meteringAreas);
++
++                        if (meteringAreaSupported) {
++                            meteringAreas = new ArrayList<>();
++                            meteringAreas.add(new Camera.Area(meteringRect, 1000));
++                            parameters.setMeteringAreas(meteringAreas);
++                        }
++
++                        try {
++                            camera.setParameters(parameters);
++                            camera.autoFocus(autoFocusCallback);
++                        } catch (Exception e) {
++                            FileLog.e(e);
++                        }
++                    }
+                 }
++            } catch (Exception e) {
++                FileLog.e(e);
+             }
+-        } catch (Exception e) {
+-            FileLog.e(e);
+-        }
++        });
+     }
+ 
+     protected int getMaxZoom() {
+@@ -483,11 +509,17 @@ public class CameraSession {
+         if (isVideo && Camera.Parameters.FLASH_MODE_ON.equals(currentFlashMode)) {
+             useTorch = true;
+         }
+-        if (isRound) {
+-            configureRoundCamera(false);
+-        } else {
+-            configurePhotoCamera();
+-        }
++        final int seq = ++inu_zoomSeq;
++        CameraController.getInstance().executeOnCameraThread(() -> {
++            if (destroyed || seq != inu_zoomSeq) {
++                return;
++            }
++            if (isRound) {
++                configureRoundCamera(false);
++            } else {
++                configurePhotoCamera();
++            }
++        });
+     }
+ 
+     protected void configureRecorder(int quality, MediaRecorder recorder) {
+@@ -519,7 +551,11 @@ public class CameraSession {
+     public void stopVideoRecording() {
+         isVideo = false;
+         useTorch = false;
+-        configurePhotoCamera();
++        CameraController.getInstance().executeOnCameraThread(() -> {
++            if (!destroyed) {
++                configurePhotoCamera();
++            }
++        });
+     }
+ 
+     private int getHigh() {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java
+index 6746125..7133f1d 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java
+@@ -15420,16 +15420,21 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
+ 
+     @Override
+     public void onSuccessDownload(String fileName) {
+-        if (documentAttachType == DOCUMENT_ATTACH_TYPE_DOCUMENT && drawPkPass && !pkPassReady && currentMessageObject != null) {
++        if (currentMessageObject == null) {
++            return;
++        }
++        if (documentAttachType == DOCUMENT_ATTACH_TYPE_DOCUMENT && drawPkPass && !pkPassReady) {
+             requestPkPass(currentMessageObject);
+         }
+         if (documentAttachType == DOCUMENT_ATTACH_TYPE_STICKER && currentMessageObject.isDice()) {
+             DownloadController.getInstance(currentAccount).removeLoadingFileObserver(this);
+             setCurrentDiceValue(true);
+         } else if (documentAttachType == DOCUMENT_ATTACH_TYPE_AUDIO || documentAttachType == DOCUMENT_ATTACH_TYPE_MUSIC) {
++            currentMessageObject.checkMediaExistance();
+             updateButtonState(false, true, false);
+             updateWaveform();
+         } else {
++            currentMessageObject.checkMediaExistance();
+             currentMessageObject.updateQualitiesCached(true);
+             if (drawVideoImageButton) {
+                 videoRadialProgress.setProgress(1, true);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+index 8181749..e4d0cda 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+@@ -21961,6 +21961,21 @@ public class ChatActivity extends BaseFragment implements
+         sendUrisAsDocuments(uris, notify, schedule_date);
+     }
+ 
++    public void inu_sendPickedDocuments(ArrayList<Uri> uris) {
++        if (uris == null || uris.isEmpty()) {
++            return;
++        }
++        if (editingMessageObject == null && chatMode == MODE_SCHEDULED) {
++            AlertsCreator.createScheduleDatePickerDialog(getParentActivity(), dialog_id, (notify, scheduleDate, scheduleRepeatPeriod) -> {
++                sendUrisAsDocuments(uris, notify, scheduleDate);
++                afterMessageSend();
++            }, themeDelegate);
++            return;
++        }
++        sendUrisAsDocuments(uris, true, 0);
++        afterMessageSend();
++    }
++
+     private void sendUrisAsDocuments(ArrayList<Uri> uris, boolean notify, int schedule_date) {
+         ArrayList<String> paths = null;
+         ArrayList<String> originalPaths = null;

@@ -1,0 +1,291 @@
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
+index 041b099..ea4b17e 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
+@@ -762,12 +762,20 @@ public class FileLoader extends BaseController {
+                 return operation;
+             }
+         }
++        for (FileUploadOperation operation : uploadOperationPathsEnc.values()) {
++            if (operation != null && operation.uiRequestTokens.contains(requestToken)) {
++                return operation;
++            }
++        }
+         return null;
+     }
+ 
+     public boolean checkUploadCaughtPremiumFloodWait(final String filename) {
+         if (filename == null) return false;
+         FileUploadOperation operation = uploadOperationPaths.get(filename);
++        if (operation == null) {
++            operation = uploadOperationPathsEnc.get(filename);
++        }
+         if (operation != null && operation.caughtPremiumFloodWait) {
+             operation.caughtPremiumFloodWait = false;
+             return true;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/FileUploadOperation.java b/TMessagesProj/src/main/java/org/telegram/messenger/FileUploadOperation.java
+index 81f0a73..0246a65 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/FileUploadOperation.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/FileUploadOperation.java
+@@ -11,6 +11,7 @@ package org.telegram.messenger;
+ import android.annotation.SuppressLint;
+ import android.app.Activity;
+ import android.content.SharedPreferences;
++import android.os.SystemClock;
+ import android.util.Log;
+ import android.util.SparseArray;
+ import android.util.SparseIntArray;
+@@ -90,6 +91,17 @@ public class FileUploadOperation {
+     protected long lastProgressUpdateTime;
+ 
+     public volatile boolean caughtPremiumFloodWait;
++    private int adaptiveMaxRequests;
++    private int maxAdaptiveRequestsLimit;
++    private double minUploadIntervalMs = 2.0;
++    private double uploadIntervalMs = 20.0;
++    private long nextUploadRequestAt;
++    private boolean uploadDispatchScheduled;
++    private int adaptiveSuccessStreak;
++    private final Runnable uploadDispatchRunnable = () -> {
++        uploadDispatchScheduled = false;
++        startUploadRequests();
++    };
+ 
+     public interface FileUploadOperationDelegate {
+         void didFinishUploadingFile(FileUploadOperation operation, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv);
+@@ -126,25 +138,57 @@ public class FileUploadOperation {
+             if (BuildVars.LOGS_ENABLED) {
+                 FileLog.d("start upload on slow network = " + slowNetwork);
+             }
+-            for (int a = 0, count = (slowNetwork ? initialRequestsSlowNetworkCount : initialRequestsCount); a < count; a++) {
++            for (int a = 0, count = Math.min(2, slowNetwork ? initialRequestsSlowNetworkCount : initialRequestsCount); a < count; a++) {
+                 startUploadRequest();
+             }
+             startUploadRequests();
+         });
+     }
+ 
+-    // Keeps the whole budget in flight. Parts used to be added one per answer, plus one per
+-    // socket write, which is rarely reported, so uploads stayed at the initial request count.
++    // Keeps the whole budget in flight with light dispatch pacing to avoid bursting into server FLOOD_PREMIUM_WAIT.
+     private void startUploadRequests() {
+-        while (state == 1 && currentUploadRequetsCount < maxRequestsCount) {
++        if (state != 1) {
++            return;
++        }
++        if (maxRequestsCount == 0) {
++            startUploadRequest();
++        }
++        int cap = adaptiveMaxRequests > 0 ? Math.min(maxRequestsCount, adaptiveMaxRequests) : maxRequestsCount;
++        while (state == 1 && currentUploadRequetsCount < cap) {
++            long now = SystemClock.elapsedRealtime();
++            long wait = nextUploadRequestAt - now;
++            if (wait > 0) {
++                if (!uploadDispatchScheduled) {
++                    uploadDispatchScheduled = true;
++                    Utilities.stageQueue.postRunnable(uploadDispatchRunnable, wait);
++                }
++                break;
++            }
+             int count = currentUploadRequetsCount;
+             startUploadRequest();
+             if (currentUploadRequetsCount == count) {
+                 break;
+             }
++            nextUploadRequestAt = now + (long) Math.ceil(uploadIntervalMs);
++            uploadIntervalMs = Math.max(minUploadIntervalMs, uploadIntervalMs * 0.75);
++            cap = adaptiveMaxRequests > 0 ? Math.min(maxRequestsCount, adaptiveMaxRequests) : maxRequestsCount;
+         }
+     }
+ 
++    public void inu_onPremiumFloodWait() {
++        Utilities.stageQueue.postRunnable(() -> {
++            if (state != 1) {
++                return;
++            }
++            adaptiveSuccessStreak = 0;
++            int ceiling = maxAdaptiveRequestsLimit > 0 ? maxAdaptiveRequestsLimit : (maxRequestsCount > 0 ? maxRequestsCount : initialRequestsCount);
++            int currentCap = adaptiveMaxRequests > 0 ? adaptiveMaxRequests : ceiling;
++            adaptiveMaxRequests = Math.max(2, currentCap / 2);
++            minUploadIntervalMs = Math.min(300.0, Math.max(80.0, minUploadIntervalMs * 1.5));
++            uploadIntervalMs = minUploadIntervalMs;
++        });
++    }
++
+     protected void onNetworkChanged(final boolean slow) {
+         if (state != 1) {
+             return;
+@@ -186,9 +230,16 @@ public class FileUploadOperation {
+         cachedResults.clear();
+ 
+         operationGuid++;
+-        for (int a = 0, count = (slowNetwork ? initialRequestsSlowNetworkCount : initialRequestsCount); a < count; a++) {
++        adaptiveMaxRequests = 0;
++        maxAdaptiveRequestsLimit = 0;
++        minUploadIntervalMs = 2.0;
++        uploadIntervalMs = 20.0;
++        nextUploadRequestAt = 0;
++        adaptiveSuccessStreak = 0;
++        for (int a = 0, count = Math.min(2, slowNetwork ? initialRequestsSlowNetworkCount : initialRequestsCount); a < count; a++) {
+             startUploadRequest();
+         }
++        startUploadRequests();
+     }
+ 
+     public void cancel() {
+@@ -207,6 +258,8 @@ public class FileUploadOperation {
+     }
+ 
+     private void cleanup() {
++        Utilities.stageQueue.cancelRunnable(uploadDispatchRunnable);
++        uploadDispatchScheduled = false;
+         if (preferences == null) {
+             preferences = ApplicationLoader.applicationContext.getSharedPreferences("uploadinfo", Activity.MODE_PRIVATE);
+         }
+@@ -259,9 +312,7 @@ public class FileUploadOperation {
+                 inu_restartUpload();
+                 return;
+             }
+-            if (currentUploadRequetsCount < maxRequestsCount) {
+-                startUploadRequest();
+-            }
++            startUploadRequests();
+         });
+     }
+ 
+@@ -348,9 +399,17 @@ public class FileUploadOperation {
+                     }
+                     uploadChunkSize = chunkSize;
+                 }
++                boolean fastUploads = desu.inugram.InuConfig.FASTER_UPLOADS.getValue();
++                boolean isPremium = AccountInstance.getInstance(currentAccount).getUserConfig().isPremium();
+                 maxRequestsCount = Math.max(1, (slowNetwork ? maxUploadingSlowNetworkKBytes : maxUploadingKBytes) / uploadChunkSize);
+-                // TDLib uploads premium files over 8 sessions.
+-                uploadConnectionsCount = AccountInstance.getInstance(currentAccount).getUserConfig().isPremium() ? ConnectionsManager.UploadConnectionsCountPremium : 4;
++                // TDLib uploads premium files over 8 sessions; unlock 8 sessions when Faster Uploads is enabled.
++                uploadConnectionsCount = (isPremium || fastUploads) ? ConnectionsManager.UploadConnectionsCountPremium : 4;
++                maxAdaptiveRequestsLimit = (!isPremium && !slowNetwork && fastUploads)
++                        ? Math.min(maxRequestsCount, ConnectionsManager.UploadConnectionsCountPremium)
++                        : maxRequestsCount;
++                if (adaptiveMaxRequests <= 0) {
++                    adaptiveMaxRequests = maxAdaptiveRequestsLimit;
++                }
+ 
+                 if (isEncrypted) {
+                     freeRequestIvs = new ArrayList<>(maxRequestsCount);
+@@ -713,6 +772,14 @@ public class FileUploadOperation {
+                         }
+                         saveInfoTimes++;
+                     }
++                    adaptiveSuccessStreak++;
++                    if (adaptiveSuccessStreak >= 8) {
++                        adaptiveSuccessStreak = 0;
++                        if (adaptiveMaxRequests > 0 && maxAdaptiveRequestsLimit > 0 && adaptiveMaxRequests < maxAdaptiveRequestsLimit) {
++                            adaptiveMaxRequests++;
++                        }
++                        minUploadIntervalMs = Math.max(2.0, minUploadIntervalMs * 0.85);
++                    }
+                     startUploadRequests();
+                 }
+             } else {
+diff --git a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+index 926246f..69792a3 100644
+--- a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
++++ b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+@@ -1576,12 +1576,21 @@ public class ConnectionsManager extends BaseController {
+     @Keep
+     public static void onPremiumFloodWait(final int currentAccount, final int requestToken, boolean isUpload) {
+         AndroidUtilities.runOnUIThread(() -> {
++            if (isUpload) {
++                FileUploadOperation operation = FileLoader.getInstance(currentAccount).findUploadOperationByRequestToken(requestToken);
++                if (operation != null) {
++                    operation.inu_onPremiumFloodWait();
++                }
++            }
+             if (UserConfig.selectedAccount != currentAccount) {
+                 return;
+             }
+             AndroidUtilities.runOnUIThread(() -> {
+                 boolean updated = false;
+                 if (isUpload) {
++                    if (desu.inugram.InuConfig.FASTER_UPLOADS.getValue()) {
++                        return;
++                    }
+                     FileUploadOperation operation = FileLoader.getInstance(currentAccount).findUploadOperationByRequestToken(requestToken);
+                     if (operation != null) {
+                         updated = !operation.caughtPremiumFloodWait;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index a229260..0e348ea 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -1600,6 +1600,24 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+         return overlayPasscodeViews.isEmpty() && this.passcodeDialog != null ? passcodeView == this.passcodeDialog.passcodeView : overlayPasscodeViews.get(overlayPasscodeViews.size() - 1) == passcodeView;
+     }
+ 
++    private String inu_getMimeExtension(Uri uri, String fallbackMime) {
++        try {
++            String mime = getContentResolver().getType(uri);
++            if (TextUtils.isEmpty(mime)) {
++                mime = fallbackMime;
++            }
++            if (!TextUtils.isEmpty(mime) && !"*/*".equals(mime)) {
++                String ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
++                if (!TextUtils.isEmpty(ext)) {
++                    return ext;
++                }
++            }
++        } catch (Throwable e) {
++            FileLog.e(e);
++        }
++        return "file";
++    }
++
+     private boolean handleIntent(Intent intent, boolean isNew, boolean restore, boolean fromPassword) {
+         return handleIntent(intent, isNew, restore, fromPassword, null, true, false);
+     }
+@@ -1818,7 +1836,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+                                     if (exportingChatUri == null) {
+                                         path = AndroidUtilities.getPath(uri);
+                                         if (!BuildVars.NO_SCOPED_STORAGE) {
+-                                            path = MediaController.copyFileToCache(uri, "file");
++                                            path = MediaController.copyFileToCache(uri, inu_getMimeExtension(uri, type));
+                                         }
+                                         if (path != null) {
+                                             if (path.startsWith("file:")) {
+@@ -1868,6 +1886,16 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+                     boolean error = false;
+                     try {
+                         ArrayList<Parcelable> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
++                        if ((uris == null || uris.isEmpty()) && intent.getClipData() != null) {
++                            android.content.ClipData clipData = intent.getClipData();
++                            uris = new ArrayList<>(clipData.getItemCount());
++                            for (int a = 0; a < clipData.getItemCount(); a++) {
++                                Uri clipUri = clipData.getItemAt(a).getUri();
++                                if (clipUri != null) {
++                                    uris.add(clipUri);
++                                }
++                            }
++                        }
+                         String type = intent.getType();
+                         if (uris != null) {
+                             for (int a = 0; a < uris.size(); a++) {
+@@ -1954,8 +1982,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+                                             continue;
+                                         }
+                                     }
++                                    String resolvedExt = inu_getMimeExtension(uri, itemType != null ? itemType : type);
+                                     if (!BuildVars.NO_SCOPED_STORAGE) {
+-                                        path = MediaController.copyFileToCache(uri, "file");
++                                        path = MediaController.copyFileToCache(uri, resolvedExt);
+                                     }
+                                     if (path != null) {
+                                         if (path.startsWith("file:")) {
+@@ -1972,7 +2001,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+                                             documentsUrisArray = new ArrayList<>();
+                                         }
+                                         documentsUrisArray.add(uri);
+-                                        documentsMimeType = type;
++                                        documentsMimeType = itemType != null ? itemType : type;
+                                     }
+                                 }
+                             }

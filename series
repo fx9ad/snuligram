@@ -528,3 +528,4 @@ feature/snuligram.patch
 feature/snuligram-fixes.patch
 bugfix/camera-anr-and-download-stall.patch
 bugfix/snuligram-camera-download-picker.patch
+bugfix/snuligram-upload-and-share.patch
